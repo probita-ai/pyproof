@@ -32,6 +32,8 @@ $ pyproof check examples
 | `decreases(n)` | Top of a `while` loop or a recursive function | `n` gets smaller each time and is not negative, so it ends |
 | `assert p` | Anywhere | Proved, not only tested |
 
+Only functions with at least one of the first four are checked. An `assert` in any other function is left alone.
+
 In a `for i in range(a, b)` loop, an invariant is also checked with `i == b`, when the loop is done. `all(...)` and `any(...)` over a `range` can be used in all of them.
 
 The contracts do nothing when your program runs, but Python still works out what is passed to `requires`, `invariant` and `decreases`. An `all(...)` there costs time.
@@ -61,7 +63,7 @@ Anything else is refused with the line it is on. It is never guessed.
 
 - Types are taken from the annotations. Python doesn't check those, so use a type checker too
 - Running out of memory or stack is not covered
-- Code elsewhere that replaces a function or a builtin while the program runs is not seen
+- Code that replaces a function or a builtin while the program runs is not always seen. The plain ways of doing so in the same file are refused
 - A list must not be changed by another thread during a call
 
 ## Work on it

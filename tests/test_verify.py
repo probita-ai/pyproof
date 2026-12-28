@@ -300,6 +300,122 @@ def test_imports_that_would_hide_contracts(line: str) -> None:
         check(line)
 
 
+def test_names_inside_all_and_any() -> None:
+    assert wrong("""
+def no_later_name(n: int) -> None:
+    requires(n == 1)
+    assert all(i + j + n >= 0 for i in range(3) for j in range(n) for n in range(2))
+def no_later_name_in_if(n: int) -> None:
+    requires(n == 3)
+    assert all(i >= 0 for i in range(3) if i < n for n in range(2))
+def no_twice(n: int) -> None:
+    requires(n == 3)
+    assert all(i >= 0 for i in range(3) for i in range(2))
+def ok_own_range(n: int) -> None:
+    requires(n > 0)
+    assert all(n < 5 for n in range(5)) and n > 0
+def bad_assert_own_range(n: int) -> None:
+    requires(n > 9)
+    assert all(n > 9 for n in range(5))
+def no_shadowed(xs: list[int]) -> None:
+    requires(len(xs) > 0)
+    assert all(len(xs) > 0 for len in range(3))
+def no_shadowed_result(xs: list[int]) -> int:
+    ensures(lambda len: len >= len(xs) - len(xs))
+    return 0
+def ok_same_name(xs: list[int]) -> int:
+    ensures(lambda r: r == 0)
+    for i in range(3):
+        invariant(all(i >= 0 for i in range(2)))
+    return 0
+""") == []
+
+
+def test_counters_used_again() -> None:
+    assert wrong("""
+def ok_reused(n: int) -> int:
+    ensures(lambda r: r >= n)
+    i, k = 0, 0
+    while k < n:
+        decreases(n - k)
+        for i in range(3):
+            pass
+        k += 1
+    return k
+def bad_assert_reused(n: int) -> None:
+    requires(n > 0)
+    i = 7
+    for i in range(n):
+        pass
+    assert i == 7
+def no_other_type(n: int) -> None:
+    requires(n > 0)
+    i = True
+    for k in range(n):
+        for i in range(3):
+            pass
+""") == []
+
+
+def test_code_that_is_never_reached() -> None:
+    assert wrong("""
+def no_yield(x: int) -> int:
+    ensures(lambda r: r == x)
+    return x
+    yield
+def no_global(x: int) -> int:
+    ensures(lambda r: r == x)
+    return x
+    global y
+def no_late_local(xs: list[int]) -> int:
+    ensures(lambda r: r == 0)
+    return len(xs) - len(xs)
+    len = 3
+""") == []
+
+
+@pytest.mark.parametrize("extra", [
+    "def h(a=(len := 5)): pass", "@d(len := 3)\ndef h(): pass", "k = lambda a=(len := 3): a", "class K((len := object)): pass",
+    "ok_size.__defaults__ = (5,)", "ok_size.__code__ = other.__code__", 'globals()["len"] = 1', "import builtins", "from builtins import setattr",
+    'setattr(ok_size, "__code__", 1)', 'exec("len = 1")', "[(len := x) for x in y]",
+])
+def test_hidden_changes(extra: str) -> None:
+    source = "def ok_size(xs: list[int]) -> int:\n    requires(True)\n    ensures(lambda r: r == len(xs))\n    return len(xs)\n"
+    assert all(r.status == "unsupported" for r in check(HEAD + source + extra + "\n")), extra
+
+
+def test_nothing_is_left_out() -> None:
+    reports = check(HEAD + """
+class A:
+    def f(self, x: int) -> int:
+        ensures(lambda r: r > x)
+        return x
+    def g(self, x: int) -> int:
+        ensures(lambda r: r > x)
+        return x
+def f(x: int) -> int:
+    ensures(lambda r: r == x)
+    return x
+""")
+    assert [(r.name, r.status) for r in reports] == [("f", "unsupported"), ("g", "unsupported"), ("f", "verified")]
+    for text in ("try:\n    from pyproof import ensures\nexcept ImportError: pass", "def f(x: int) -> int:\n    from pyproof import ensures\n    return x"):
+        with pytest.raises(ValueError, match="import contracts by name"):
+            check(text)
+
+
+def test_files_are_read_as_python_reads_them() -> None:
+    body = HEAD + "def f(x: int) -> int:\n    ensures(lambda r: r == x)\n    # \\u000a    return 0\n    return x\n"
+    assert check(("# coding: raw_unicode_escape\n" + body).encode())[0].status == "not proved"
+    assert check(b"\xef\xbb\xbf" + body.encode())[0].status == "verified"
+    with pytest.raises(ValueError, match="too deeply nested"):
+        check(HEAD + "def f(x: int) -> int:\n    ensures(lambda r: r == x)\n    return x" + " + 0" * 5000)
+
+
+def test_counterexamples_are_short() -> None:
+    f = check(HEAD + "def f(a: list[int], n: int) -> None:\n    requires(n >= 0 and len(a) > 2)\n    assert a[2] > 100\n")[0].failures[0]
+    assert f.example["a"].count(",") in (2, 3) and "…" not in f.example["a"]
+
+
 def test_examples_and_command_line(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
     assert main(["check", str(Path(__file__).parent.parent / "examples")]) == 0
     assert "5 verified" in capsys.readouterr().out

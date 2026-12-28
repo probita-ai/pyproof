@@ -57,7 +57,7 @@ def main(argv: list[str] | None = None) -> int:
             files.append(p)
     for path in files:
         try:
-            found += [(path, r) for r in check(path.read_text(encoding="utf-8"), args.timeout)]
+            found += [(path, r) for r in check(path.read_bytes(), args.timeout)]
         except (OSError, SyntaxError, ValueError) as e:
             errors.append(f"{path}: {e}")
     if not found and not errors:
