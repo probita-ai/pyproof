@@ -17,6 +17,7 @@ classifiers = ["Development Status :: 2 - Pre-Alpha", "Topic :: Software Develop
 pyproven = "pyproven.cli:main"
 
 [project.urls]
+Documentation = "https://probita-ai.github.io/pyproven/"
 Repository = "https://github.com/probita-ai/pyproven"
 Issues = "https://github.com/probita-ai/pyproven/issues"
 

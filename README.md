@@ -6,6 +6,8 @@ Prove that Python functions keep their promises, for every input, with [Z3](http
 pip install pyproven
 ```
 
+**[Documentation](https://probita-ai.github.io/pyproven/)**
+
 **Early work:** it covers a part of Python. It is the Python counterpart of [tsproof](https://github.com/probita-ai/tsproof).
 
 ```python
@@ -131,5 +133,7 @@ uv venv && uv pip install -e . pytest
 ```
 
 `tests/fuzz.py` and `tests/fuzz_values.py` write random functions, run them, and report any proof that a real run contradicts.
+
+`python scripts/site.py` writes the documentation to `site/`. It is made from this file and from the library, and published on each push to `main`.
 
 To release, change the version in `pyproject.toml`, `action.yml` and the workflow example above on a branch, merge it, then push a tag such as `v0.2.2` from `main`. A workflow runs the tests and publishes that version to PyPI.
