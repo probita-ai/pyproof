@@ -1,4 +1,4 @@
-"""Writes random functions, runs them on every small input, and compares that with what pyproof says.
+"""Writes random functions, runs them on every small input, and compares that with what pyproven says.
 
     python tests/fuzz.py --seed 1 --count 200
 
@@ -14,7 +14,7 @@ import random
 from collections.abc import Callable
 from typing import Any
 
-from pyproof.verify import check
+from pyproven.verify import check
 
 PARAMS = {"p": range(-3, 4), "q": range(-3, 4), "c": (False, True), "xs": [list(x) for n in range(3) for x in itertools.product((-1, 0, 2), repeat=n)]}
 LIMITS = """    requires(-3 <= p <= 3 and -3 <= q <= 3)
@@ -27,12 +27,13 @@ class Skip(Exception):
 
 
 class Broken(Exception):
-    """Something pyproof should have noticed."""
+    """Something pyproven should have noticed."""
 
 
 class Writer:
     def __init__(self, rng: random.Random, helper: bool) -> None:
         self.r, self.helper, self.n = rng, helper, 0
+        self.counters: list[str] = []
 
     def number(self, names: list[str], depth: int = 2) -> str:
         r = self.r
@@ -62,7 +63,7 @@ class Writer:
         if r.random() < 0.2:
             return "c"
         if r.random() < 0.15:
-            i = f"i{self.n}"
+            i = r.choice([f"i{self.n}", *names])
             self.n += 1
             return f"{r.choice(['all', 'any'])}(xs[{i}] {r.choice(['<', '<=', '==', '!='])} {r.choice(names)} for {i} in range({r.choice(['0, ', '', '1, '])}len(xs)))"
         a, b = self.number(names, depth), self.number(names, depth)
@@ -76,6 +77,8 @@ class Writer:
             k = self.r.randrange(10)
             if k < 4:
                 v = self.r.choice(["a", "b", "d"])
+                if loop and v in self.counters:
+                    continue
                 out.append(f"{pad}{v} = {self.number(names)}")
                 if v not in names:
                     names.append(v)
@@ -90,8 +93,9 @@ class Writer:
             elif k == 7 and loop:
                 out.append(f"{pad}if {self.truth(names)}:\n{pad}    {self.r.choice(['break', 'continue'])}")
             elif k >= 8 and depth:
-                i = f"k{self.n}"
+                i = self.r.choice([f"k{self.n}", "a", "b"])
                 self.n += 1
+                self.counters.append(i)
                 if self.r.random() < 0.5:
                     span = self.r.choice(["len(xs)", "3", "p", "q, p", "1, len(xs)", "a" if "a" in names else "2"])
                     out += [f"{pad}for {i} in range({span}):", f"{pad}    invariant({self.truth([*names, i], 0)})"] if self.r.random() < 0.5 else [f"{pad}for {i} in range({span}):"]
@@ -105,7 +109,7 @@ class Writer:
         return out or [f"{pad}pass"]
 
     def function(self, name: str) -> str:
-        body = self.block(["p", "q"], 4, 1)
+        body = self.block(["p", "q"], 4, 2)
         return f"def {name}(p: int, q: int, c: bool, xs: list[int]) -> int:\n{LIMITS}    ensures(PROMISE)\n" + "\n".join(body) + f"\n    return {self.number(['p', 'q'], 1)}\n"
 
 
@@ -135,7 +139,7 @@ def load(source: str) -> Callable[..., Any]:
         return range(*args)
 
     env: dict[str, Any] = {"range": limited, "needed": needed, "requires": requires, "ensures": lambda f: None, "invariant": invariant, "decreases": lambda n: None}
-    exec("\n".join(x for x in source.splitlines() if not x.startswith("from pyproof")), env)
+    exec("\n".join(x for x in source.splitlines() if not x.startswith("from pyproven")), env)
 
     def run(*args: Any) -> Any:
         steps[0] = 0
@@ -180,7 +184,7 @@ def main(argv: list[str] | None = None) -> int:
         low, high = (min(good), max(good)) if good else (0, 0)
         # The first is true exactly when nothing else goes wrong. The others are not.
         for promise, true in ((f"{low} <= r <= {high}", True), (f"r > {low}", False), (f"r != {rng.choice(good) if good else 0}", False)):
-            source = "from pyproof import decreases, ensures, invariant, requires\n\n\n" + body.replace("PROMISE", f"lambda r: {promise}")
+            source = "from pyproven import decreases, ensures, invariant, requires\n\n\n" + body.replace("PROMISE", f"lambda r: {promise}")
             try:
                 reports = {r.name: r for r in check(source, 3000)}
             except Exception as e:

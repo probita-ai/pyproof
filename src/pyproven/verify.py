@@ -100,6 +100,18 @@ def argument(node: ast.Expr) -> ast.expr:
 
 def bound_names(node: ast.AST) -> Iterator[str]:
     """Every name that running this gives a value to, without going into functions and classes."""
+    # What is worked out where a function or class is written, such as a default value, can still name things.
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        for outer in [node.args, *([] if isinstance(node, ast.Lambda) else [*node.decorator_list, *([node.returns] if node.returns else [])])]:
+            yield from bound_names(outer)
+    if isinstance(node, ast.ClassDef):
+        for outer in [*node.decorator_list, *node.bases, *node.keywords]:
+            yield from bound_names(outer)
+    if isinstance(node, ast.comprehension):
+        # Its variable is only known inside, but `:=` reaches out of it.
+        for outer in [node.iter, *node.ifs]:
+            yield from bound_names(outer)
+        return
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
         yield node.name
         # `global x` in a function changes the module.
@@ -122,23 +134,46 @@ def bound_names(node: ast.AST) -> Iterator[str]:
         yield from bound_names(child)
 
 
+def patches(tree: ast.Module) -> ast.AST | None:
+    """Code that plainly changes functions or builtins behind their names. Not every way of doing so can be seen."""
+    functions = {s.name for s in tree.body if isinstance(s, ast.FunctionDef)}
+    hidden = {"__code__", "__defaults__", "__kwdefaults__", "__globals__", "__builtins__"}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name) and n.id in ("globals", "exec", "__builtins__"):
+            return n
+        if isinstance(n, ast.Attribute) and n.attr in hidden:
+            return n
+        if isinstance(n, (ast.Import, ast.ImportFrom)) and ("builtins" in [a.name for a in n.names] or getattr(n, "module", None) == "builtins"):
+            return n
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name):
+            if n.func.id in ("vars", "locals") and not n.args:
+                return n
+            if n.func.id in ("setattr", "delattr") and n.args and isinstance(n.args[0], ast.Name) and n.args[0].id in functions:
+                return n
+    return None
+
+
 class Module:
-    def __init__(self, source: str) -> None:
+    def __init__(self, source: str | bytes) -> None:
         self.tree = ast.parse(source)
         self.bound: Counter[str] = Counter(n for s in self.tree.body for n in bound_names(s))
         self.functions: dict[str, Function] = {}
         self.reports: dict[str, Report] = {}
+        # Contracts in places where they cannot be checked.
+        self.misplaced: list[Report] = []
         self.contracts: set[str] = set()
         star = False
+        patch = patches(self.tree)
         for s in ast.walk(self.tree):
             if isinstance(s, ast.ImportFrom):
                 star |= any(a.name == "*" for a in s.names)
             # Contracts under another name would be missed, and a missed contract looks like a passed one.
-            renamed = isinstance(s, ast.ImportFrom) and s.module == "pyproof" and any(a.asname not in (None, a.name) or a.name == "*" for a in s.names)
-            if renamed or (isinstance(s, ast.Import) and any(a.name == "pyproof" for a in s.names)):
-                raise ValueError(f"line {s.lineno}: import contracts by name, as in `from pyproof import requires, ensures`")
+            renamed = isinstance(s, ast.ImportFrom) and s.module == "pyproven" and (s not in self.tree.body or any(a.asname not in (None, a.name) or a.name == "*" for a in s.names))
+            renamed |= isinstance(s, ast.ImportFrom) and (s.module or "").startswith("pyproven.") and any(a.name in CONTRACTS or a.name == "*" for a in s.names)
+            if renamed or (isinstance(s, ast.Import) and any(a.name.split(".")[0] == "pyproven" for a in s.names)):
+                raise ValueError(f"line {s.lineno}: import contracts by name at the top level of the file, as in `from pyproven import requires, ensures`")
         for s in self.tree.body:
-            if isinstance(s, ast.ImportFrom) and s.module == "pyproof" and s.level == 0:
+            if isinstance(s, ast.ImportFrom) and s.module == "pyproven" and s.level == 0:
                 self.contracts |= {a.name for a in s.names if a.name in CONTRACTS and a.asname in (None, a.name)}
         for s in self.tree.body:
             if isinstance(s, ast.FunctionDef) and self.has_contract(s):
@@ -146,19 +181,20 @@ class Module:
                 try:
                     if star:
                         raise Unsupported(s, "`from ... import *` could replace any name used here; import names one by one")
+                    if patch:
+                        raise Unsupported(patch, f"this can change what a function or builtin does: {ast.unparse(patch)}")
                     self.functions[s.name] = self.read(s)
                 except Unsupported as e:
                     refuse(report, e)
             elif self.has_contract(s):
-                for f in ast.walk(s):
-                    if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef)) and self.has_contract(f):
-                        refuse(self.reports.setdefault(f.name, Report(f.name, f.lineno)), Unsupported(f, "only plain functions at the top level of a file can have contracts"))
-                        break
-                else:
-                    refuse(self.reports.setdefault("<module>", Report("<module>", s.lineno)), Unsupported(s, "contracts belong inside a function"))
+                inside = [f for f in ast.walk(s) if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef)) and self.has_contract(f)]
+                for f in inside or [s]:
+                    self.misplaced.append(Report(getattr(f, "name", "<module>"), f.lineno))
+                    refuse(self.misplaced[-1], Unsupported(f, "only plain functions at the top level of a file can have contracts" if inside else "contracts belong inside a function"))
 
     def has_contract(self, node: ast.AST) -> bool:
-        return any(contract_call(n) in self.contracts for n in ast.walk(node) if isinstance(n, ast.Call))
+        # A file that uses pyproven at all may have taken one of the names from somewhere else, which is then refused.
+        return bool(self.contracts) and any(contract_call(n) for n in ast.walk(node) if isinstance(n, ast.Call))
 
     def builtin(self, node: ast.AST, name: str) -> None:
         if self.bound[name]:
@@ -180,6 +216,10 @@ class Module:
             raise Unsupported(f, f"`{f.name}` is defined more than once")
         if f.decorator_list:
             raise Unsupported(f.decorator_list[0], "decorators can change what a function does, so they are not supported")
+        for n in ast.walk(f):
+            # Even where it is never reached, `yield` makes calling the function do something else.
+            if isinstance(n, (ast.Yield, ast.YieldFrom, ast.Await, ast.Global, ast.Nonlocal)):
+                raise Unsupported(n, f"{type(n).__name__} is not supported")
         a = f.args
         if a.vararg or a.kwarg:
             raise Unsupported(f, "*args and **kwargs are not supported")
@@ -189,7 +229,8 @@ class Module:
         if "None" in params.values():
             raise Unsupported(f, "a parameter cannot be None")
         for default in [*a.defaults, *(d for d in a.kw_defaults if d)]:
-            if not isinstance(default, ast.Constant) or type(default.value) not in (int, bool):
+            number = default.operand if isinstance(default, ast.UnaryOp) and isinstance(default.op, ast.USub) else default
+            if not isinstance(number, ast.Constant) or type(number.value) not in (int, bool):
                 raise Unsupported(default, "a default value must be a number, True or False")
         ret = self.sort(f.returns, f)
         body = list(f.body)
@@ -213,30 +254,43 @@ class Module:
                 if x.args.vararg or x.args.kwarg or x.args.kwonlyargs or x.args.posonlyargs or x.args.defaults or plain != (0 if ret == "None" else 1):
                     raise Unsupported(s, "the lambda takes the result and nothing else" if ret != "None" else "this function returns nothing, so write ensures(lambda: ...)")
                 out.ensures.append(x)
+        placed = {id(s.value) for s in f.body if isinstance(s, ast.Expr) and s not in body}
+        for loop in ast.walk(f):
+            if isinstance(loop, (ast.For, ast.While)):
+                for s in loop.body:
+                    if contract_call(s) not in ("invariant", "decreases"):
+                        break
+                    assert isinstance(s, ast.Expr)
+                    placed.add(id(s.value))
+        for n in ast.walk(f):
+            # Checked here because code that is never reached is not run, and its contracts would go unnoticed.
+            if isinstance(n, ast.Call) and (kind := contract_call(n)) and id(n) not in placed:
+                raise Unsupported(n, f"{kind}(...) must come first in a {'loop' if kind == 'invariant' else 'function or loop' if kind == 'decreases' else 'function'}")
         return out
 
     def contract_name(self, node: ast.AST, name: str, f: Function) -> None:
         if name not in self.contracts or self.bound[name] != 1 or name in f.local:
-            raise Unsupported(node, f"`{name}` must be the one imported from pyproof")
+            raise Unsupported(node, f"`{name}` must be the one imported from pyproven")
 
     def check(self, timeout: int = 10_000) -> list[Report]:
         runs = {name: Run(self, f, self.reports[name], timeout) for name, f in self.functions.items()}
         for run in runs.values():
             run.go()
         # A proof that used another function's promise counts only if that promise is proved.
-        def trusted(name: str, seen: frozenset[str] = frozenset()) -> bool:
-            return name in seen or (self.reports[name].status == "verified" and all(trusted(c, seen | {name}) for c in runs[name].calls))
-        weak = [n for n, r in runs.items() if self.reports[n].status == "verified" and not trusted(n)]
-        def ends(name: str, seen: frozenset[str] = frozenset()) -> bool:
-            if name in seen or name not in runs or not runs[name].loops_end:
-                return False
-            return all((c == name and runs[name].f.decreases is not None) or ends(c, seen | {name}) for c in runs[name].calls)
-        for name in runs:
-            self.reports[name].terminates = self.reports[name].status == "verified" and name not in weak and ends(name)
-        for name in weak:
+        proved = {n for n in runs if self.reports[n].status == "verified"}
+        trusted = set(proved)
+        while weak := {n for n in trusted if not runs[n].calls <= trusted}:
+            trusted -= weak
+        # Start with functions that end by themselves, then add those that only call such functions.
+        ending: set[str] = set()
+        while more := {n for n in trusted - ending if runs[n].loops_end and all(c in ending or (c == n and runs[n].f.decreases is not None) for c in runs[n].calls)}:
+            ending |= more
+        for name in ending:
+            self.reports[name].terminates = True
+        for name in proved - trusted:
             self.reports[name].status = "conditional"
-            self.reports[name].message = "it relies on " + ", ".join(sorted(c for c in runs[name].calls if not trusted(c))) + ", which is not proved"
-        return sorted(self.reports.values(), key=lambda r: r.line)
+            self.reports[name].message = "it relies on " + ", ".join(sorted(runs[name].calls - trusted)) + ", which is not proved"
+        return sorted([*self.reports.values(), *self.misplaced], key=lambda r: r.line)
 
 
 def refuse(report: Report, e: Unsupported) -> None:
@@ -304,6 +358,11 @@ class Run:
             failure = Failure(getattr(at, "lineno", 0), kind, text, "false" if answer == z3.sat else "undecided", abstract=st.abstract)
             if answer == z3.sat:
                 model = s.model()
+                # Short lists are easier to read, and are shown in full.
+                s.set("timeout", min(self.timeout, 1000))
+                s.add(*[v.size <= 4 for v in self.entry.values() if isinstance(v, List)])
+                if s.check() == z3.sat:
+                    model = s.model()
                 failure.example = {p: show(model, v) for p, v in self.entry.items()}
                 if kind == "ensures" and self.result is not None:
                     failure.result = show(model, self.result)
@@ -420,8 +479,6 @@ class Run:
         match s:
             case ast.Pass():
                 return [("next", st)]
-            case ast.Expr() if kind := contract_call(s):
-                raise Unsupported(s, f"{kind}(...) must come first in a {'loop' if kind == 'invariant' else 'function or loop'}")
             case ast.Expr(value=ast.Call()):
                 self.ev(s.value, st)
                 return [("next", st)]
@@ -433,6 +490,9 @@ class Run:
             case ast.AnnAssign(target=ast.Name(id=name), value=value) if value is not None:
                 sort = self.m.sort(s.annotation, s)
                 st.env[name] = self.want(self.ev(value, st), sort, value)
+                return [("next", st)]
+            case ast.AnnAssign(target=ast.Name(), value=None):
+                self.m.sort(s.annotation, s)
                 return [("next", st)]
             case ast.AugAssign(target=ast.Name(id=name)):
                 read = ast.copy_location(ast.Name(name, ast.Load()), s)
@@ -494,9 +554,9 @@ class Run:
         if isinstance(s, ast.For):
             if not isinstance(s.target, ast.Name):
                 raise Unsupported(s.target, "a loop needs one variable")
+            # The loop sets it each time round, so giving it another value in between makes no difference to the loop.
             counter = s.target.id
-            if counter in changed:
-                raise Unsupported(s, f"the loop gives `{counter}` another value")
+            changed.discard(counter)
             low, high = self.span(s.iter, st)
         else:
             changed |= set(bound_names(s.test))
@@ -539,6 +599,8 @@ class Run:
                 ends.append(x)
                 continue
             for n, sort in sorts.items():
+                if n not in x.env:
+                    raise Unsupported(s, f"`{n}` may be of another type after a round of this loop")
                 if self.sort_of(x.env[n]) != sort:
                     raise Unsupported(s, f"`{n}` changes from {sort} to {self.sort_of(x.env[n])} in this loop")
             establish(x, at + 1 if counter else None, "after each round")
@@ -550,6 +612,9 @@ class Run:
         for x in ends:
             # A variable the loop may never have reached has no certain value.
             x.env = {n: v for n, v in x.env.items() if n in st.env and n != counter}
+            if counter in st.env and self.sort_of(st.env[counter]) == "int":
+                # Either the last number or, if there was none, what it was before.
+                x.env[counter] = self.fresh(counter, "int")
             out.append(("next", x))
         return out
 
@@ -568,13 +633,13 @@ class Run:
     def span(self, x: ast.expr, st: State) -> tuple[z3.ArithRef, z3.ArithRef]:
         if not (isinstance(x, ast.Call) and isinstance(x.func, ast.Name) and x.func.id == "range" and 1 <= len(x.args) <= 2 and not x.keywords):
             raise Unsupported(x, f"only range(n) and range(a, b) can be gone through: {ast.unparse(x)}")
-        self.builtin(x, "range")
+        self.builtin(x, "range", st)
         vs = [self.want(self.ev(a, st), "int", a) for a in x.args]
         return (vs[0], vs[1]) if len(vs) == 2 else (z3.IntVal(0), vs[0])
 
-    def builtin(self, at: ast.AST, name: str) -> None:
+    def builtin(self, at: ast.AST, name: str, st: State) -> None:
         self.m.builtin(at, name)
-        if name in self.local:
+        if name in self.local or name in st.env:
             raise Unsupported(at, f"`{name}` is given another meaning in this function")
 
     def ev(self, e: ast.expr, st: State) -> Value:
@@ -678,10 +743,10 @@ class Run:
     def call(self, name: str, e: ast.Call, st: State) -> Value:
         if name in CONTRACTS:
             raise Unsupported(e, f"{name}(...) must be a statement of its own")
-        if name in self.local:
+        if name in self.local or name in st.env:
             raise Unsupported(e, f"`{name}` is a variable here")
         if name in BUILTINS:
-            self.builtin(e, name)
+            self.builtin(e, name, st)
             if e.keywords or any(isinstance(a, ast.Starred) for a in e.args):
                 raise Unsupported(e, f"this use of {name} is not supported")
             if name in ("all", "any") and len(e.args) == 1:
@@ -763,6 +828,9 @@ class Run:
     def quantified(self, every: bool, x: ast.expr, st: State) -> z3.BoolRef:
         if not isinstance(x, ast.GeneratorExp):
             raise Unsupported(x, "write it as all(... for i in range(...))")
+        names = [g.target.id for g in x.generators if isinstance(g.target, ast.Name)]
+        if len(set(names)) != len(x.generators):
+            raise Unsupported(x, "each `for` needs one variable of its own")
         return self.each(every, x, x.generators, st)
 
     def each(self, every: bool, x: ast.GeneratorExp, generators: list[ast.comprehension], st: State) -> z3.BoolRef:
@@ -775,7 +843,9 @@ class Run:
         i = self.fresh(g.target.id, "int")
         assert isinstance(i, z3.ArithRef)
         env = st.env
-        st.env = {**env, g.target.id: i}
+        # All the variables belong to the whole expression, so a later one has no value yet, whatever it is outside.
+        later = {n.target.id for n in generators if isinstance(n.target, ast.Name)}
+        st.env = {**{n: v for n, v in env.items() if n not in later}, g.target.id: i}
         self.pure += 1
         try:
             with self.under(z3.And(low <= i, i < high), st):
@@ -804,6 +874,9 @@ def show(model: z3.ModelRef, v: Value) -> str:
     return plain(v) if v is not None else "None"
 
 
-def check(source: str, timeout: int = 10_000) -> list[Report]:
+def check(source: str | bytes, timeout: int = 10_000) -> list[Report]:
     """Check every function in the source that has a contract."""
-    return Module(source).check(timeout)
+    try:
+        return Module(source).check(timeout)
+    except RecursionError:
+        raise ValueError("this file is too deeply nested") from None

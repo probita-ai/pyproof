@@ -1,4 +1,4 @@
-"""Contracts for Python functions. They do nothing when the program runs; `pyproof check` proves them."""
+"""Contracts for Python functions. They do nothing when the program runs; `pyproven check` proves them."""
 
 from collections.abc import Callable
 

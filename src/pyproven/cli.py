@@ -1,4 +1,4 @@
-"""The command line: `pyproof check <files or folders>`."""
+"""The command line: `pyproven check <files or folders>`."""
 
 from __future__ import annotations
 
@@ -40,8 +40,8 @@ def text(path: Path, r: Report) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     solver = version("z3-solver")
-    parser = argparse.ArgumentParser(prog="pyproof", description="Prove that Python functions meet their contracts.")
-    parser.add_argument("--version", action="version", version=f"pyproof {version('pyproof')}, z3-solver {solver}")
+    parser = argparse.ArgumentParser(prog="pyproven", description="Prove that Python functions meet their contracts.")
+    parser.add_argument("--version", action="version", version=f"pyproven {version('pyproven')}, z3-solver {solver}")
     commands = parser.add_subparsers(dest="command", required=True)
     c = commands.add_parser("check", help="exit with 0 only if everything is proved")
     c.add_argument("paths", nargs="+", type=Path)
@@ -57,7 +57,7 @@ def main(argv: list[str] | None = None) -> int:
             files.append(p)
     for path in files:
         try:
-            found += [(path, r) for r in check(path.read_text(encoding="utf-8"), args.timeout)]
+            found += [(path, r) for r in check(path.read_bytes(), args.timeout)]
         except (OSError, SyntaxError, ValueError) as e:
             errors.append(f"{path}: {e}")
     if not found and not errors:

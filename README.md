@@ -1,11 +1,15 @@
-# pyproof
+# pyproven
 
 Prove that Python functions keep their promises, for every input, with [Z3](https://github.com/Z3Prover/z3).
 
-**Early work, not on PyPI yet.** It is the Python counterpart of [tsproof](https://github.com/probita-ai/tsproof).
+```
+pip install pyproven
+```
+
+**Early work:** it covers a small part of Python so far. It is the Python counterpart of [tsproof](https://github.com/probita-ai/tsproof).
 
 ```python
-from pyproof import ensures, requires
+from pyproven import ensures, requires
 
 def clamp(x: int, lo: int, hi: int) -> int:
     requires(lo <= hi)
@@ -14,7 +18,7 @@ def clamp(x: int, lo: int, hi: int) -> int:
 ```
 
 ```
-$ pyproof check examples
+$ pyproven check examples
 ✓ verified    clamp  2/2 goals, always ends  examples/basics.py:6
 ```
 
@@ -27,6 +31,8 @@ $ pyproof check examples
 | `invariant(p)` | Top of a loop | `p` holds each time the loop decides whether to go on |
 | `decreases(n)` | Top of a `while` loop or a recursive function | `n` gets smaller each time and is not negative, so it ends |
 | `assert p` | Anywhere | Proved, not only tested |
+
+Only functions with at least one of the first four are checked. An `assert` in any other function is left alone.
 
 In a `for i in range(a, b)` loop, an invariant is also checked with `i == b`, when the loop is done. `all(...)` and `any(...)` over a `range` can be used in all of them.
 
@@ -57,7 +63,7 @@ Anything else is refused with the line it is on. It is never guessed.
 
 - Types are taken from the annotations. Python doesn't check those, so use a type checker too
 - Running out of memory or stack is not covered
-- Code elsewhere that replaces a function or a builtin while the program runs is not seen
+- Code that replaces a function or a builtin while the program runs is not always seen. The plain ways of doing so in the same file are refused
 - A list must not be changed by another thread during a call
 
 ## Work on it
@@ -68,3 +74,5 @@ uv venv && uv pip install -e . pytest
 ```
 
 `tests/fuzz.py` writes random functions, runs them, and reports any proof that a real run contradicts.
+
+To release, change the version in `pyproject.toml` on a branch, merge it, then push a tag such as `v0.1.0` from `main`. A workflow runs the tests and publishes that version to PyPI.
