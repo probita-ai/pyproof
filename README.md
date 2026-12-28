@@ -2,7 +2,11 @@
 
 Prove that Python functions keep their promises, for every input, with [Z3](https://github.com/Z3Prover/z3).
 
-**Early work, not on PyPI yet.** It is the Python counterpart of [tsproof](https://github.com/probita-ai/tsproof).
+```
+pip install pyproof
+```
+
+**Early work:** it covers a small part of Python so far. It is the Python counterpart of [tsproof](https://github.com/probita-ai/tsproof).
 
 ```python
 from pyproof import ensures, requires
@@ -68,3 +72,5 @@ uv venv && uv pip install -e . pytest
 ```
 
 `tests/fuzz.py` writes random functions, runs them, and reports any proof that a real run contradicts.
+
+To release, change the version in `pyproject.toml` on a branch, merge it, then push a tag such as `v0.1.0` from `main`. A workflow runs the tests and publishes that version to PyPI.

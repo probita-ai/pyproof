@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pyproof"
-version = "0.1.0.dev0"
+version = "0.1.0"
 description = "Contracts for Python functions, proved for every input with Z3."
 readme = "README.md"
 license = "Apache-2.0"
