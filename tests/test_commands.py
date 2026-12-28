@@ -143,3 +143,21 @@ def test_nothing_is_weaker_than_itself() -> None:
     found = [c for f in files for c in compare(f.read_bytes(), f.read_bytes(), 5000)]
     assert len(found) >= 55
     assert [(c.name, c.findings) for c in found if c.status != "ok"] == []
+
+
+def test_diff_when_errors_need_more() -> None:
+    root = "def f(n: int, m: int) -> int:\n    raises(ValueError, n < 0)\n    ensures(lambda r: r == n)\n    if n < 0:\n        raise ValueError\n    return n\n"
+    for more in ("n >= 0", "n >= 0 or m > 0"):
+        found = compare((HEAD + root).encode(), (HEAD + root.replace("    raises", f"    requires({more})\n    raises")).encode(), 3000)[0]
+        assert found.status == "weaker" and found.findings[0].message == f"it now needs more from its callers: {more}"
+    both = root.replace("    raises", "    requires(m > 0)\n    raises")
+    assert status(both, both) == "ok"
+    assert status(both, both.replace("m > 0", "m > -3")) == "ok"
+
+
+def test_deep_files() -> None:
+    deep = F.replace("n > 0", "n > 0" + " + 1" * 5000)
+    with pytest.raises(ValueError, match="too deeply nested"):
+        status(deep, deep)
+    with pytest.raises(ValueError, match="too deeply nested"):
+        audit(HEAD + deep)
