@@ -392,7 +392,7 @@ class Expressions(Values):
             s = self.span(g.target, g.iter, st)
             i = z3.Int(self.names("i"))
             inside, new = z3.And(s.low <= i, i < s.high), self.round(s, i)
-        env = st.env
+        env, known = st.env, len(st.facts)
         st.env = {**{n: v for n, v in env.items() if n not in later}, **new}
         try:
             with self.under(inside, st, x):
@@ -401,6 +401,9 @@ class Expressions(Values):
                     holds = self.each(every, x, generators[1:], st)
         finally:
             st.env = env
+        if self.quiet:
+            # Reading this contract cannot fail, whichever one it is at, not only for the one looked at here.
+            st.facts[known:] = [z3.ForAll([i], x) for x in st.facts[known:]]
         inside = z3.And(inside, kept)
         return z3.ForAll([i], z3.Implies(inside, holds)) if every else z3.Exists([i], z3.And(inside, holds))
 
