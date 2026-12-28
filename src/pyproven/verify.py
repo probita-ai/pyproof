@@ -169,6 +169,7 @@ class Module:
                 star |= any(a.name == "*" for a in s.names)
             # Contracts under another name would be missed, and a missed contract looks like a passed one.
             renamed = isinstance(s, ast.ImportFrom) and s.module == "pyproven" and (s not in self.tree.body or any(a.asname not in (None, a.name) or a.name == "*" for a in s.names))
+            renamed |= isinstance(s, ast.ImportFrom) and (s.module or "").startswith("pyproven.") and any(a.name in CONTRACTS or a.name == "*" for a in s.names)
             if renamed or (isinstance(s, ast.Import) and any(a.name.split(".")[0] == "pyproven" for a in s.names)):
                 raise ValueError(f"line {s.lineno}: import contracts by name at the top level of the file, as in `from pyproven import requires, ensures`")
         for s in self.tree.body:
@@ -192,7 +193,8 @@ class Module:
                     refuse(self.misplaced[-1], Unsupported(f, "only plain functions at the top level of a file can have contracts" if inside else "contracts belong inside a function"))
 
     def has_contract(self, node: ast.AST) -> bool:
-        return any(contract_call(n) in self.contracts for n in ast.walk(node) if isinstance(n, ast.Call))
+        # A file that uses pyproven at all may have taken one of the names from somewhere else, which is then refused.
+        return bool(self.contracts) and any(contract_call(n) for n in ast.walk(node) if isinstance(n, ast.Call))
 
     def builtin(self, node: ast.AST, name: str) -> None:
         if self.bound[name]:
@@ -227,7 +229,8 @@ class Module:
         if "None" in params.values():
             raise Unsupported(f, "a parameter cannot be None")
         for default in [*a.defaults, *(d for d in a.kw_defaults if d)]:
-            if not isinstance(default, ast.Constant) or type(default.value) not in (int, bool):
+            number = default.operand if isinstance(default, ast.UnaryOp) and isinstance(default.op, ast.USub) else default
+            if not isinstance(number, ast.Constant) or type(number.value) not in (int, bool):
                 raise Unsupported(default, "a default value must be a number, True or False")
         ret = self.sort(f.returns, f)
         body = list(f.body)
@@ -251,6 +254,18 @@ class Module:
                 if x.args.vararg or x.args.kwarg or x.args.kwonlyargs or x.args.posonlyargs or x.args.defaults or plain != (0 if ret == "None" else 1):
                     raise Unsupported(s, "the lambda takes the result and nothing else" if ret != "None" else "this function returns nothing, so write ensures(lambda: ...)")
                 out.ensures.append(x)
+        placed = {id(s.value) for s in f.body if isinstance(s, ast.Expr) and s not in body}
+        for loop in ast.walk(f):
+            if isinstance(loop, (ast.For, ast.While)):
+                for s in loop.body:
+                    if contract_call(s) not in ("invariant", "decreases"):
+                        break
+                    assert isinstance(s, ast.Expr)
+                    placed.add(id(s.value))
+        for n in ast.walk(f):
+            # Checked here because code that is never reached is not run, and its contracts would go unnoticed.
+            if isinstance(n, ast.Call) and (kind := contract_call(n)) and id(n) not in placed:
+                raise Unsupported(n, f"{kind}(...) must come first in a {'loop' if kind == 'invariant' else 'function or loop' if kind == 'decreases' else 'function'}")
         return out
 
     def contract_name(self, node: ast.AST, name: str, f: Function) -> None:
@@ -262,18 +277,19 @@ class Module:
         for run in runs.values():
             run.go()
         # A proof that used another function's promise counts only if that promise is proved.
-        def trusted(name: str, seen: frozenset[str] = frozenset()) -> bool:
-            return name in seen or (self.reports[name].status == "verified" and all(trusted(c, seen | {name}) for c in runs[name].calls))
-        weak = [n for n, r in runs.items() if self.reports[n].status == "verified" and not trusted(n)]
-        def ends(name: str, seen: frozenset[str] = frozenset()) -> bool:
-            if name in seen or name not in runs or not runs[name].loops_end:
-                return False
-            return all((c == name and runs[name].f.decreases is not None) or ends(c, seen | {name}) for c in runs[name].calls)
-        for name in runs:
-            self.reports[name].terminates = self.reports[name].status == "verified" and name not in weak and ends(name)
-        for name in weak:
+        proved = {n for n in runs if self.reports[n].status == "verified"}
+        trusted = set(proved)
+        while weak := {n for n in trusted if not runs[n].calls <= trusted}:
+            trusted -= weak
+        # Start with functions that end by themselves, then add those that only call such functions.
+        ending: set[str] = set()
+        while more := {n for n in trusted - ending if runs[n].loops_end and all(c in ending or (c == n and runs[n].f.decreases is not None) for c in runs[n].calls)}:
+            ending |= more
+        for name in ending:
+            self.reports[name].terminates = True
+        for name in proved - trusted:
             self.reports[name].status = "conditional"
-            self.reports[name].message = "it relies on " + ", ".join(sorted(c for c in runs[name].calls if not trusted(c))) + ", which is not proved"
+            self.reports[name].message = "it relies on " + ", ".join(sorted(runs[name].calls - trusted)) + ", which is not proved"
         return sorted([*self.reports.values(), *self.misplaced], key=lambda r: r.line)
 
 
@@ -463,8 +479,6 @@ class Run:
         match s:
             case ast.Pass():
                 return [("next", st)]
-            case ast.Expr() if kind := contract_call(s):
-                raise Unsupported(s, f"{kind}(...) must come first in a {'loop' if kind == 'invariant' else 'function or loop'}")
             case ast.Expr(value=ast.Call()):
                 self.ev(s.value, st)
                 return [("next", st)]
@@ -476,6 +490,9 @@ class Run:
             case ast.AnnAssign(target=ast.Name(id=name), value=value) if value is not None:
                 sort = self.m.sort(s.annotation, s)
                 st.env[name] = self.want(self.ev(value, st), sort, value)
+                return [("next", st)]
+            case ast.AnnAssign(target=ast.Name(), value=None):
+                self.m.sort(s.annotation, s)
                 return [("next", st)]
             case ast.AugAssign(target=ast.Name(id=name)):
                 read = ast.copy_location(ast.Name(name, ast.Load()), s)
@@ -537,9 +554,9 @@ class Run:
         if isinstance(s, ast.For):
             if not isinstance(s.target, ast.Name):
                 raise Unsupported(s.target, "a loop needs one variable")
+            # The loop sets it each time round, so giving it another value in between makes no difference to the loop.
             counter = s.target.id
-            if counter in changed:
-                raise Unsupported(s, f"the loop gives `{counter}` another value")
+            changed.discard(counter)
             low, high = self.span(s.iter, st)
         else:
             changed |= set(bound_names(s.test))

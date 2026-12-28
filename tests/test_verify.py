@@ -1,5 +1,6 @@
 """ok_ functions must be proved, bad_<kind>_ must fail with that kind of goal, and no_ must be refused."""
 
+import time
 from pathlib import Path
 
 import pytest
@@ -149,11 +150,31 @@ def no_after(n: int) -> int:
     for i in range(n):
         pass
     return i
-def no_counter(n: int) -> int:
+def ok_counter(n: int) -> int:
+    requires(n >= 0)
     ensures(lambda r: r == n)
+    k = 0
     for i in range(n):
+        invariant(k == i)
         i = 0
-    return n
+        k += 1
+    return k
+def bad_assert_counter(n: int) -> None:
+    requires(n > 0)
+    for i in range(n):
+        i = 5
+        assert i < n
+def ok_nested(n: int) -> int:
+    requires(n >= 0)
+    ensures(lambda r: r >= 0)
+    k: int
+    k = 0
+    for _ in range(n):
+        invariant(k >= 0)
+        for _ in range(n):
+            invariant(k >= 0)
+            k += 1
+    return k
 """) == []
 
 
@@ -163,6 +184,12 @@ def ok_inc(n: int, by: int = 1) -> int:
     requires(by > 0)
     ensures(lambda r: r > n)
     return n + by
+def ok_back(n: int, by: int = -1) -> int:
+    ensures(lambda r: r == n + by)
+    return n + by
+def ok_use_back(n: int) -> int:
+    ensures(lambda r: r == n - 1)
+    return ok_back(n)
 def ok_use(n: int) -> int:
     ensures(lambda r: r > n + 1)
     return ok_inc(n=ok_inc(n), by=2)
@@ -414,6 +441,38 @@ def test_files_are_read_as_python_reads_them() -> None:
 def test_counterexamples_are_short() -> None:
     f = check(HEAD + "def f(a: list[int], n: int) -> None:\n    requires(n >= 0 and len(a) > 2)\n    assert a[2] > 100\n")[0].failures[0]
     assert f.example["a"].count(",") in (2, 3) and "…" not in f.example["a"]
+
+
+def test_contracts_that_would_go_unnoticed() -> None:
+    assert wrong("""
+def no_dead_promise(n: int) -> int:
+    requires(n > 0)
+    return n
+    ensures(lambda r: r > n)
+def no_dead_invariant(n: int) -> int:
+    requires(n > 0)
+    for i in range(n):
+        continue
+        invariant(False)
+    return n
+def no_nested_contract(n: int) -> int:
+    requires(n > 0)
+    if n > 1:
+        requires(n > 2)
+    return n
+""") == []
+    source = "def ok(n: int) -> int:\n    requires(n > 0)\n    return n\ndef bad(n: int) -> int:\n    ensures(lambda r: r > n)\n    return n\n"
+    assert [r.status for r in check("from pyproven import requires\nfrom mine import ensures\n" + source)] == ["verified", "unsupported"]
+    with pytest.raises(ValueError, match="import contracts by name"):
+        check("from pyproven import requires\nfrom pyproven.__init__ import ensures\n" + source)
+
+
+def test_many_calls_do_not_take_forever() -> None:
+    first = "".join(f"def f{i}(n: int) -> int:\n    ensures(lambda r: r == 0)\n    return 0\n" for i in range(3))
+    rest = "".join(f"def f{i}(n: int) -> int:\n    ensures(lambda r: r == 0)\n    return f{i - 1}(n) + f{i - 2}(n) + f{i - 3}(n)\n" for i in range(3, 60))
+    start = time.monotonic()
+    assert all(r.status == "verified" and r.terminates for r in check(HEAD + first + rest))
+    assert time.monotonic() - start < 20
 
 
 def test_examples_and_command_line(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
