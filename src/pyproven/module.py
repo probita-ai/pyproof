@@ -1,0 +1,384 @@
+"""Reads a source file: which functions have contracts, what the contracts are, and what each name means.
+
+Anything unclear is refused by raising Unsupported. Nothing is guessed.
+"""
+
+from __future__ import annotations
+
+import ast
+import warnings
+from collections import Counter
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from functools import lru_cache
+from pathlib import Path
+
+from .types import BOOL, FLOAT, INT, KEYS, NONE, STR, Type, changeable
+
+CONTRACTS = {"requires", "ensures", "invariant", "decreases", "modifies", "raises"}
+BUILTINS = {"len", "abs", "min", "max", "range", "enumerate", "all", "any", "int", "bool", "str", "float", "list", "dict", "set", "tuple"}
+ERRORS = {"ArithmeticError", "AssertionError", "Exception", "IndexError", "KeyError", "LookupError", "NotImplementedError", "OverflowError", "RuntimeError", "TypeError", "ValueError", "ZeroDivisionError"}
+
+
+class Unsupported(Exception):
+    def __init__(self, node: ast.AST, message: str) -> None:
+        super().__init__(message)
+        self.line = getattr(node, "lineno", 0)
+
+
+@dataclass
+class Failure:
+    line: int
+    kind: str
+    text: str
+    reason: str
+    example: dict[str, str] = field(default_factory=dict)
+    result: str | None = None
+    abstract: bool = False
+
+
+@dataclass
+class Report:
+    name: str
+    line: int
+    status: str = "verified"
+    goals: int = 0
+    proved: int = 0
+    terminates: bool = False
+    failures: list[Failure] = field(default_factory=list)
+    message: str | None = None
+    message_line: int | None = None
+
+
+@dataclass
+class Function:
+    home: Module
+    node: ast.FunctionDef
+    params: dict[str, Type]
+    ret: Type
+    local: set[str]
+    requires: list[ast.expr] = field(default_factory=list)
+    ensures: list[ast.Lambda] = field(default_factory=list)
+    raises: list[tuple[str, ast.expr]] = field(default_factory=list)
+    modifies: list[str] = field(default_factory=list)
+    decreases: ast.expr | None = None
+    body: list[ast.stmt] = field(default_factory=list)
+
+
+def contract_call(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Expr):
+        node = node.value
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in CONTRACTS:
+        return node.func.id
+    return None
+
+
+def argument(node: ast.Expr) -> ast.expr:
+    call = node.value
+    assert isinstance(call, ast.Call)
+    if len(call.args) != 1 or call.keywords or isinstance(call.args[0], ast.Starred):
+        raise Unsupported(node, f"{ast.unparse(call.func)}(...) takes one value")
+    return call.args[0]
+
+
+def bound_names(node: ast.AST) -> Iterator[str]:
+    """Every name that running this gives a value to, without going into functions and classes."""
+    # What is worked out where a function or class is written, such as a default value, can still name things.
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        for outer in [node.args, *([] if isinstance(node, ast.Lambda) else [*node.decorator_list, *([node.returns] if node.returns else [])])]:
+            yield from bound_names(outer)
+    if isinstance(node, ast.ClassDef):
+        for outer in [*node.decorator_list, *node.bases, *node.keywords]:
+            yield from bound_names(outer)
+    if isinstance(node, ast.comprehension):
+        # Its variable is only known inside, but `:=` reaches out of it.
+        for outer in [node.iter, *node.ifs]:
+            yield from bound_names(outer)
+        return
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        yield node.name
+        # `global x` in a function changes the module.
+        for inner in ast.walk(node):
+            if isinstance(inner, ast.Global):
+                yield from inner.names
+        return
+    if isinstance(node, ast.Lambda):
+        return
+    if isinstance(node, (ast.Import, ast.ImportFrom)):
+        for alias in node.names:
+            yield alias.asname or alias.name.split(".")[0]
+    if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+        yield node.id
+    if isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
+        yield node.name
+    if isinstance(node, ast.MatchMapping) and node.rest:
+        yield node.rest
+    for child in ast.iter_child_nodes(node):
+        yield from bound_names(child)
+
+
+def patches(tree: ast.Module) -> ast.AST | None:
+    """Code that plainly changes functions or builtins behind their names. Not every way of doing so can be seen."""
+    functions = {s.name for s in tree.body if isinstance(s, (ast.FunctionDef, ast.ClassDef))}
+    hidden = {"__code__", "__defaults__", "__kwdefaults__", "__globals__", "__builtins__"}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name) and n.id in ("globals", "exec", "__builtins__"):
+            return n
+        if isinstance(n, ast.Attribute) and (n.attr in hidden or (not isinstance(n.ctx, ast.Load) and isinstance(n.value, ast.Name) and n.value.id in functions)):
+            return n
+        # Giving something a new `__eq__` or the like can change a class under another name.
+        if isinstance(n, ast.Attribute) and not isinstance(n.ctx, ast.Load) and n.attr.startswith("__") and n.attr.endswith("__") and n.attr != "__doc__":
+            return n
+        if isinstance(n, ast.Attribute) and n.attr == "modules" and isinstance(n.value, ast.Name) and n.value.id == "sys":
+            return n
+        if isinstance(n, ast.ImportFrom) and n.module == "sys" and any(a.name == "modules" for a in n.names):
+            return n
+        if isinstance(n, (ast.Import, ast.ImportFrom)) and ("builtins" in [a.name for a in n.names] or getattr(n, "module", None) == "builtins"):
+            return n
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name):
+            if n.func.id in ("vars", "locals") and not n.args:
+                return n
+            if n.func.id in ("setattr", "delattr") and len(n.args) > 1 and isinstance(n.args[1], ast.Constant) and str(n.args[1].value).startswith("__"):
+                return n
+            if n.func.id in ("setattr", "delattr") and n.args and isinstance(n.args[0], ast.Name) and n.args[0].id in functions:
+                return n
+    return None
+
+
+class Module:
+    def __init__(self, source: str | bytes) -> None:
+        self.tree = ast.parse(source)
+        # Finds what Python only notices later, such as a `return` outside a function.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            compile(source, "<file>", "exec", dont_inherit=True)
+        self.bound: Counter[str] = Counter(n for s in self.tree.body for n in bound_names(s))
+        self.functions: dict[str, Function] = {}
+        self.reports: dict[str, Report] = {}
+        # Contracts in places where they cannot be checked.
+        self.misplaced: list[Report] = []
+        self.contracts: set[str] = set()
+        self.records: dict[str, Type] = {}
+        # Filled in by the verifier: which functions only return lists, dicts and sets that they made.
+        self.makes_new: dict[str, bool] = {}
+        self.defaults: dict[str, dict[str, ast.expr]] = {}
+        star = False
+        patch = patches(self.tree)
+        for s in ast.walk(self.tree):
+            if isinstance(s, ast.ImportFrom):
+                star |= any(a.name == "*" for a in s.names)
+            # Contracts under another name would be missed, and a missed contract looks like a passed one.
+            renamed = isinstance(s, ast.ImportFrom) and s.module == "pyproven" and (s not in self.tree.body or any(a.asname not in (None, a.name) or a.name == "*" for a in s.names))
+            renamed |= isinstance(s, ast.ImportFrom) and (s.module or "").startswith("pyproven.") and any(a.name in CONTRACTS or a.name == "*" for a in s.names)
+            if renamed or (isinstance(s, ast.Import) and any(a.name.split(".")[0] == "pyproven" for a in s.names)):
+                raise ValueError(f"line {s.lineno}: import contracts by name at the top level of the file, as in `from pyproven import requires, ensures`")
+        for s in self.tree.body:
+            if isinstance(s, ast.ImportFrom) and s.module == "pyproven" and s.level == 0:
+                self.contracts |= {a.name for a in s.names if a.name in CONTRACTS | {"old"} and a.asname in (None, a.name)}
+            if isinstance(s, ast.ImportFrom) and s.level == 0 and (s.module or "").startswith("pyproven.std."):
+                library = standard(s.module or "")
+                for a in s.names:
+                    if library and a.asname in (None, a.name) and a.name in library.functions and self.bound[a.name] == 1:
+                        self.functions[a.name] = library.functions[a.name]
+        for s in self.tree.body:
+            if isinstance(s, ast.ClassDef) and not star and not patch:
+                self.record(s)
+        for s in self.tree.body:
+            if isinstance(s, ast.FunctionDef) and self.has_contract(s):
+                report = self.reports[s.name] = Report(s.name, s.lineno)
+                try:
+                    if star:
+                        raise Unsupported(s, "`from ... import *` could replace any name used here; import names one by one")
+                    if patch:
+                        raise Unsupported(patch, f"this can change what a function or builtin does: {ast.unparse(patch)}")
+                    self.functions[s.name] = self.read(s)
+                except Unsupported as e:
+                    refuse(report, e)
+            elif self.has_contract(s):
+                inside = [f for f in ast.walk(s) if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef)) and self.has_contract(f)]
+                for f in inside or [s]:
+                    self.misplaced.append(Report(getattr(f, "name", "<module>"), f.lineno))
+                    refuse(self.misplaced[-1], Unsupported(f, "only plain functions at the top level of a file can have contracts" if inside else "contracts belong inside a function"))
+
+    def has_contract(self, node: ast.AST) -> bool:
+        # A file that uses pyproven at all may have taken one of the names from somewhere else, which is then refused.
+        return bool(self.contracts) and any(contract_call(n) for n in ast.walk(node) if isinstance(n, ast.Call))
+
+    def builtin(self, node: ast.AST, name: str) -> None:
+        if self.bound[name]:
+            raise Unsupported(node, f"`{name}` is given another meaning in this file")
+
+    def record(self, c: ast.ClassDef) -> None:
+        """A frozen dataclass that only has fields. Any other class is left unknown, and refused where it is used."""
+        imported = any(isinstance(s, ast.ImportFrom) and s.module == "dataclasses" and s.level == 0 and any(a.name == "dataclass" and a.asname in (None, a.name) for a in s.names) for s in self.tree.body)
+        if not imported or self.bound["dataclass"] != 1 or self.bound[c.name] != 1 or c.bases or c.keywords or len(c.decorator_list) != 1 or getattr(c, "type_params", None):
+            return
+        d = c.decorator_list[0]
+        if not (isinstance(d, ast.Call) and isinstance(d.func, ast.Name) and d.func.id == "dataclass" and not d.args and {k.arg for k in d.keywords} <= {"frozen", "slots", "kw_only"}):
+            return
+        options = {k.arg: k.value.value for k in d.keywords if isinstance(k.value, ast.Constant)}
+        if len(options) != len(d.keywords) or options.get("frozen") is not True or options.get("kw_only"):
+            return
+        # `:=` in a default value or annotation gives the class another field value.
+        if any(isinstance(n, ast.NamedExpr) for n in ast.walk(c)):
+            return
+        fields: dict[str, Type] = {}
+        defaults: dict[str, ast.expr] = {}
+        methods = {s.name for s in c.body if isinstance(s, ast.FunctionDef)}
+        for s in c.body:
+            # A method does not change what the fields are. Calls to it are refused.
+            if isinstance(s, ast.FunctionDef) and not s.decorator_list and not s.name.startswith("__"):
+                continue
+            if isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) and isinstance(s.value.value, str):
+                continue
+            if not (isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name)) or s.target.id in fields or s.target.id in methods or s.target.id.startswith("__"):
+                return
+            try:
+                t = self.type(s.annotation, s)
+                if s.value:
+                    self.default(s.value, t)
+                    defaults[s.target.id] = s.value
+            except Unsupported:
+                return
+            if changeable(t) or t == NONE:
+                return
+            fields[s.target.id] = t
+        if fields:
+            self.records[c.name] = Type("record", tuple(fields.values()), c.name, tuple(fields))
+            self.defaults[c.name] = defaults
+
+    def default(self, x: ast.expr, t: Type) -> None:
+        number = x.operand if isinstance(x, ast.UnaryOp) and isinstance(x.op, ast.USub) else x
+        if not isinstance(number, ast.Constant) or (x is not number and type(number.value) not in (int, float)) or type(number.value) not in (int, float, bool, str, type(None)):
+            raise Unsupported(x, "a default value must be a number, a string, True, False or None")
+        given = {int: INT, float: FLOAT, bool: BOOL, str: STR, type(None): NONE}[type(number.value)]
+        if given != t and not (t.kind == "optional" and given in (NONE, t.args[0])):
+            raise Unsupported(x, f"this default value is not a {t}: {ast.unparse(x)}")
+
+    def type(self, node: ast.expr | None, at: ast.AST) -> Type:
+        """What an annotation means."""
+        if node is None:
+            raise Unsupported(at, "a type is needed here, such as int or list[str]")
+        match node:
+            case ast.Constant(value=None):
+                return NONE
+            case ast.Name(id="int" | "bool" | "str" | "float" as name):
+                self.builtin(at, name)
+                return {"int": INT, "bool": BOOL, "str": STR, "float": FLOAT}[name]
+            case ast.Name(id=name) if name in self.records:
+                return self.records[name]
+            case ast.BinOp(op=ast.BitOr()):
+                sides = [self.type(x, at) for x in (node.left, node.right)]
+                rest = [t for t in sides if t != NONE]
+                if len(rest) == 1 and rest[0].kind != "optional":
+                    return Type("optional", (rest[0],))
+            case ast.Subscript(value=ast.Name(id="list" | "set" as name)):
+                self.builtin(at, name)
+                t = self.type(node.slice, at)
+                if t != NONE and (name == "list" or t in KEYS):
+                    return Type(name, (t,))
+            case ast.Subscript(value=ast.Name(id="dict"), slice=ast.Tuple(elts=[key, value])):
+                self.builtin(at, "dict")
+                k, v = self.type(key, at), self.type(value, at)
+                if k in KEYS and v != NONE:
+                    return Type("dict", (k, v))
+            case ast.Subscript(value=ast.Name(id="tuple"), slice=ast.Tuple(elts=parts)) if len(parts) >= 2:
+                self.builtin(at, "tuple")
+                ts = tuple(self.type(p, at) for p in parts)
+                if NONE not in ts:
+                    return Type("tuple", ts)
+        raise Unsupported(at, f"this type is not supported: {ast.unparse(node)}")
+
+    def read(self, f: ast.FunctionDef) -> Function:
+        if self.bound[f.name] != 1:
+            raise Unsupported(f, f"`{f.name}` is defined more than once")
+        if f.decorator_list:
+            raise Unsupported(f.decorator_list[0], "decorators can change what a function does, so they are not supported")
+        for n in ast.walk(f):
+            # Even where it is never reached, `yield` makes calling the function do something else.
+            if isinstance(n, (ast.Yield, ast.YieldFrom, ast.Await, ast.Global, ast.Nonlocal)):
+                raise Unsupported(n, f"{type(n).__name__} is not supported")
+        a = f.args
+        if a.vararg or a.kwarg:
+            raise Unsupported(f, "*args and **kwargs are not supported")
+        if getattr(f, "type_params", None):
+            raise Unsupported(f, "generic functions are not supported yet")
+        params = {p.arg: self.type(p.annotation, p) for p in [*a.posonlyargs, *a.args, *a.kwonlyargs]}
+        if NONE in params.values():
+            raise Unsupported(f, "a parameter cannot be None")
+        plain = [*a.posonlyargs, *a.args]
+        for p, default in [*zip(plain[len(plain) - len(a.defaults) :], a.defaults), *zip(a.kwonlyargs, a.kw_defaults)]:
+            if default:
+                self.default(default, params[p.arg])
+        ret = self.type(f.returns, f)
+        body = list(f.body)
+        if isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
+            body.pop(0)
+        out = Function(self, f, params, ret, set(params) | {n for s in body for n in bound_names(s)}, body=body)
+        while body and (kind := contract_call(body[0])) in ("requires", "ensures", "decreases", "modifies", "raises"):
+            s = body.pop(0)
+            self.contract_name(s, kind, out)
+            if kind == "raises":
+                assert isinstance(s, ast.Expr) and isinstance(s.value, ast.Call)
+                given = s.value.args
+                if len(given) != 2 or s.value.keywords or not isinstance(given[0], ast.Name) or given[0].id not in ERRORS:
+                    raise Unsupported(s, "write raises(ValueError, n < 0), with a built-in error and when it is raised")
+                self.error(given[0], given[0].id, out)
+                out.raises.append((given[0].id, given[1]))
+                continue
+            if kind == "modifies":
+                assert isinstance(s, ast.Expr) and isinstance(s.value, ast.Call)
+                for x in s.value.args:
+                    if not isinstance(x, ast.Name) or params.get(x.id, INT).kind not in ("list", "dict", "set"):
+                        raise Unsupported(s, "modifies(...) takes parameters that are lists, dicts or sets")
+                    out.modifies.append(x.id)
+                if s.value.keywords or not s.value.args:
+                    raise Unsupported(s, "modifies(...) takes parameters that are lists, dicts or sets")
+                continue
+            x = argument(s)
+            if kind == "requires":
+                out.requires.append(x)
+            elif kind == "decreases":
+                if out.decreases:
+                    raise Unsupported(s, "one decreases(...) is enough")
+                out.decreases = x
+            else:
+                if not isinstance(x, ast.Lambda):
+                    raise Unsupported(s, "write the promise as a lambda, such as ensures(lambda r: r >= 0)")
+                plain = len(x.args.args)
+                if x.args.vararg or x.args.kwarg or x.args.kwonlyargs or x.args.posonlyargs or x.args.defaults or plain != (0 if ret == NONE else 1):
+                    raise Unsupported(s, "the lambda takes the result and nothing else" if ret != NONE else "this function returns nothing, so write ensures(lambda: ...)")
+                out.ensures.append(x)
+        placed = {id(s.value) for s in f.body if isinstance(s, ast.Expr) and s not in body}
+        for loop in ast.walk(f):
+            if isinstance(loop, (ast.For, ast.While)):
+                for s in loop.body:
+                    if contract_call(s) not in ("invariant", "decreases"):
+                        break
+                    assert isinstance(s, ast.Expr)
+                    placed.add(id(s.value))
+        for n in ast.walk(f):
+            # Checked here because code that is never reached is not run, and its contracts would go unnoticed.
+            if isinstance(n, ast.Call) and (kind := contract_call(n)) and id(n) not in placed:
+                raise Unsupported(n, f"{kind}(...) must come first in a {'loop' if kind == 'invariant' else 'function or loop' if kind == 'decreases' else 'function'}")
+        return out
+
+    def error(self, at: ast.AST, name: str, f: Function) -> None:
+        self.builtin(at, name)
+        if name in f.local:
+            raise Unsupported(at, f"`{name}` is given another meaning in this function")
+
+    def contract_name(self, node: ast.AST, name: str, f: Function) -> None:
+        if name not in self.contracts or self.bound[name] != 1 or name in f.local:
+            raise Unsupported(node, f"`{name}` must be the one imported from pyproven")
+
+
+def refuse(report: Report, e: Unsupported) -> None:
+    report.status, report.message, report.message_line = "unsupported", str(e), e.line
+
+
+@lru_cache(maxsize=None)
+def standard(name: str) -> Module | None:
+    """A module of proved functions that comes with pyproven. Its tests prove it, so callers only need the contracts."""
+    file = Path(__file__).parent / "std" / f"{name.removeprefix('pyproven.std.')}.py"
+    return Module(file.read_bytes()) if name.count(".") == 2 and file.is_file() else None

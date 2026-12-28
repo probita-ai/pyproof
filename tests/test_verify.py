@@ -62,7 +62,7 @@ def no_mixed(a: int, b: bool) -> bool:
 def no_true_division(a: int) -> int:
     ensures(lambda r: r == a)
     return a / 1
-def no_truthy(a: int) -> bool:
+def bad_ensures_truthy(a: int) -> bool:
     ensures(lambda r: r)
     return not a
 """) == []
@@ -477,7 +477,7 @@ def test_many_calls_do_not_take_forever() -> None:
 
 def test_examples_and_command_line(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
     assert main(["check", str(Path(__file__).parent.parent / "examples")]) == 0
-    assert "5 verified" in capsys.readouterr().out
+    assert "10 verified" in capsys.readouterr().out
     bad = tmp_path / "bad.py"
     bad.write_text(HEAD + "def f(n: int) -> int:\n    ensures(lambda r: r > n)\n    return n\n")
     assert main(["check", str(bad)]) == 1

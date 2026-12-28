@@ -6,7 +6,7 @@ Prove that Python functions keep their promises, for every input, with [Z3](http
 pip install pyproven
 ```
 
-**Early work:** it covers a small part of Python so far. It is the Python counterpart of [tsproof](https://github.com/probita-ai/tsproof).
+**Early work:** it covers a part of Python. It is the Python counterpart of [tsproof](https://github.com/probita-ai/tsproof).
 
 ```python
 from pyproven import ensures, requires
@@ -30,38 +30,95 @@ $ pyproven check examples
 | `ensures(lambda r: p)` | Top of a function | `p` holds for the result `r`. Parameters mean the values passed in. Use `lambda:` if nothing is returned |
 | `invariant(p)` | Top of a loop | `p` holds each time the loop decides whether to go on |
 | `decreases(n)` | Top of a `while` loop or a recursive function | `n` gets smaller each time and is not negative, so it ends |
+| `modifies(xs, ...)` | Top of a function | It changes these lists, dicts or sets, and no others that it was given |
+| `raises(ValueError, p)` | Top of a function | It raises this error exactly when `p` holds at the start |
+| `old(x)` | In `ensures` and `invariant` | `x` as it was when the function was called |
 | `assert p` | Anywhere | Proved, not only tested |
 
-Only functions with at least one of the first four are checked. An `assert` in any other function is left alone.
+```python
+from pyproven import ensures, modifies, old, requires
 
-In a `for i in range(a, b)` loop, an invariant is also checked with `i == b`, when the loop is done. `all(...)` and `any(...)` over a `range` can be used in all of them.
+def swap(xs: list[int], i: int, j: int) -> None:
+    requires(0 <= i < len(xs) and 0 <= j < len(xs))
+    modifies(xs)
+    ensures(lambda: xs[i] == old(xs)[j] and xs[j] == old(xs)[i])
+    xs[i], xs[j] = xs[j], xs[i]
+```
 
-The contracts do nothing when your program runs, but Python still works out what is passed to `requires`, `invariant` and `decreases`. An `all(...)` there costs time.
+Only functions with at least one of these contracts are checked. An `assert` in any other function is left alone.
+
+In a `for i in range(a, b)` loop, an invariant is also checked with `i == b`, when the loop is done. `all(...)` and `any(...)` can go over a `range`, a list, a text, a dict or a set.
+
+The contracts do nothing when your program runs, but Python still works out what is passed to them, except inside `ensures(lambda ...)`. An `all(...)` there costs time.
 
 ## What it checks
 
 - Every promise, for every path
-- Every index is in the list. Negative indexes count from the end, as in Python
+- Every index is in the list or text, and every key is in the dict. Negative indexes count from the end, as in Python
+- Nothing that may be `None` is used as if it were not
+- A list, dict or set changes only if the contract says so, also when it has two names
+- Errors are raised exactly when `raises` says so, and callers never cause one
 - Nothing is divided by zero. `//` and `%` round down, as in Python
 - `requires` can be met by some input, and `ensures` says something
 
-`int` has no upper limit in Python, so there is no overflow.
+`int` has no upper limit in Python, so there is no overflow. A `float` is treated as the 64-bit number it is, with rounding, infinity and `nan`.
 
 A result is `verified`, `not proved`, `unsupported`, or `conditional` if it relies on a function that is not proved. Only `verified` everywhere exits with 0. "May not end" means the promises hold if the function returns, but it is not proved that it does.
 
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `pyproven check src` | Proves every contract. Exits with 0 only if all of them hold |
+| `pyproven diff src --base main` | Fails if a contract asks for more or promises less than at a git revision. The solver compares them, so other wording is fine |
+| `pyproven audit src` | Makes small changes to each body, such as `<` to `<=`, and shows which ones the contract does not notice |
+
+Options: `--timeout MS`, `--json`, and `--github` for `check` and `diff`, which marks problems on the lines of a pull request.
+
+In a GitHub workflow, this does both `check` and, on pull requests, `diff`:
+
+```yaml
+- uses: actions/checkout@v7
+- uses: probita-ai/pyproven@v0.2.0
+  with:
+    paths: src
+```
+
+## Proved functions to use
+
+`pyproven.std` has 46 functions that are proved and always end. Callers can rely on their contracts.
+
+```python
+from pyproven.std.lists import index_of, swap
+```
+
+| Module | Functions |
+| --- | --- |
+| `lists` | `index_of`, `last_index_of`, `index_of_text`, `is_sorted`, `binary_search`, `maximum`, `minimum`, `take`, `drop`, `reversed_copy`, `repeated`, `with_item`, `inserted`, `removed`, `without`, `is_prefix`, `added`, `swap`, `fill`, `reverse` |
+| `ints` | `clamp`, `sign`, `distance`, `in_range`, `is_even`, `divide_up`, `round_down_to`, `wrap`, `square_root`, `sum_to` |
+| `strings` | `is_empty`, `surround`, `first_part`, `shorten`, `before`, `after`, `with_prefix`, `with_suffix`, `pad_start`, `pad_end` |
+| `dicts` | `get_or`, `count_up`, `forget`, `positions`, `to_set`, `has_repeats` |
+
 ## What it supports
 
-- `int`, `bool`, and reading from `list[int]` and `list[bool]`, with type annotations
-- `if`, `while`, `for i in range(...)`, `break`, `continue`, `return`, `assert`
-- `+`, `-`, `*`, `//`, `%`, comparisons, `and`, `or`, `not`, `a if c else b`
-- `len`, `abs`, `min`, `max`
-- Calls to functions with contracts in the same file
+- `int`, `bool`, `str`, `float`, `list`, `dict`, `set`, `tuple[int, str]`, `int | None`, and classes with `@dataclass(frozen=True)`, all with type annotations
+- `if`, `while`, `for` over a `range`, a list, a text or `enumerate(...)`, `break`, `continue`, `return`, `assert`, `raise`
+- Arithmetic, comparisons, `and`, `or`, `not`, `in`, `a if c else b`, slices, f-strings, `[f(x) for x in xs]` without `if`
+- `len`, `abs`, `min`, `max`, `str`, and copies with `list(xs)`, `dict(d)`, `set(s)` or `.copy()`
+- On lists: `append`, `extend`, `pop()`, `clear`, `xs[i] = x`, `+=`. On dicts: `d[k] = v`, `del d[k]`, `get`, `pop`, `clear`. On sets: `add`, `remove`, `discard`, `clear`
+- On texts: `startswith`, `endswith`, `find`, `removeprefix`, `removesuffix`
+- Calls to functions with contracts in the same file and in `pyproven.std`
 
 Anything else is refused with the line it is on. It is never guessed.
 
+Not supported yet: `try`, classes that change, functions as arguments, generic functions, `async`, calls to other files, going through a dict or set with `for`, comparing texts with `<`, and changing a list inside a list. A whole number and a float can't be mixed, except for numbers written in the code, as in `x / 2`.
+
 ## Limits
 
-- Types are taken from the annotations. Python doesn't check those, so use a type checker too
+- Types are taken from the annotations. Python doesn't check those, so use a type checker too. A parameter that says `float` must be given a float, not a whole number
+- A list, dict or set in `modifies` must not also be passed as another argument, or be inside one. Calls in checked functions are proved not to
+- Characters above U+2FFFF are not covered
+- Turning whole numbers of more than 4300 digits into text raises an error in Python, which is not covered
 - Running out of memory or stack is not covered
 - Code that replaces a function or a builtin while the program runs is not always seen. The plain ways of doing so in the same file are refused
 - A list must not be changed by another thread during a call
@@ -73,6 +130,6 @@ uv venv && uv pip install -e . pytest
 .venv/bin/pytest
 ```
 
-`tests/fuzz.py` writes random functions, runs them, and reports any proof that a real run contradicts.
+`tests/fuzz.py` and `tests/fuzz_values.py` write random functions, run them, and report any proof that a real run contradicts.
 
-To release, change the version in `pyproject.toml` on a branch, merge it, then push a tag such as `v0.1.0` from `main`. A workflow runs the tests and publishes that version to PyPI.
+To release, change the version in `pyproject.toml`, `action.yml` and the workflow example above on a branch, merge it, then push a tag such as `v0.2.0` from `main`. A workflow runs the tests and publishes that version to PyPI.
