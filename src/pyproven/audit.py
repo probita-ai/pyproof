@@ -133,6 +133,13 @@ def differs(a: Run, b: Run, timeout: int) -> tuple[str, dict[str, str]]:
 
 def audit(source: str | bytes, timeout: int = 10_000) -> list[Audit]:
     """The functions of a file whose contracts are all proved."""
+    try:
+        return audited(source, timeout)
+    except RecursionError:
+        raise ValueError("this file is too deeply nested") from None
+
+
+def audited(source: str | bytes, timeout: int) -> list[Audit]:
     m = Module(source)
     if bad := [r.name for r in prove(m, timeout) if r.status != "verified"]:
         raise ValueError(f"audit needs a file where everything is proved; {', '.join(bad)} is not")

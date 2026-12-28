@@ -73,6 +73,13 @@ def plain(m: Module, reports: list[Report]) -> dict[str, Report]:
 
 def compare(before: bytes, now: bytes | None, timeout: int) -> list[Change]:
     """What happened to each function that had a contract."""
+    try:
+        return changes(before, now, timeout)
+    except RecursionError:
+        raise ValueError("this file is too deeply nested") from None
+
+
+def changes(before: bytes, now: bytes | None, timeout: int) -> list[Change]:
     old, new = Module(before), Module(now if now is not None else b"")
     was = plain(old, check(before, timeout))
     has = plain(new, check(now, timeout)) if now is not None else {}
@@ -113,6 +120,9 @@ def stand_in(source: bytes, new: Module, f: Function, g: Function, timeout: int)
     # Whether it ends is compared apart from this.
     contracts = [s for s in contracts if not ast.unparse(s).startswith("decreases(")]
     body: list[ast.stmt] = []
+    # An error is only promised to callers that meet `requires`, so what is needed now must also hold wherever the error was promised.
+    needs = [ast.Assert(x, None) for x in g.requires]
+    needed = {ast.unparse(x) for x in g.requires}
     for error, when in f.raises:
         same = [w for e, w in g.raises if e == error]
         if not same:
@@ -121,7 +131,7 @@ def stand_in(source: bytes, new: Module, f: Function, g: Function, timeout: int)
         still: ast.expr = same[0] if len(same) == 1 else ast.BoolOp(ast.Or(), same)
         others = [ast.UnaryOp(ast.Not(), w) for e, w in g.raises if e != error]
         still = ast.BoolOp(ast.And(), [still, *others]) if others else still
-        body.append(ast.If(when, [ast.Assert(still, None), ast.Raise(ast.Name(error, ast.Load()), None)], []))
+        body.append(ast.If(when, [*needs, ast.Assert(still, None), ast.Raise(ast.Name(error, ast.Load()), None)], []))
     if out:
         return out
     a = f.node.args
@@ -139,7 +149,8 @@ def stand_in(source: bytes, new: Module, f: Function, g: Function, timeout: int)
     for x in r.failures:
         if x.reason in ("trivial", "contradiction"):
             continue
-        what = f"{WORDS.get(x.kind, x.kind)}: {x.text.removesuffix(f', needed by {f.node.name}')}"
+        kind = "requires" if x.kind == "assert" and x.text in needed else x.kind
+        what = f"{WORDS.get(kind, kind)}: {x.text.removesuffix(f', needed by {f.node.name}')}"
         out.append(Finding("weaker", what, x.example) if x.reason == "false" else Finding("review", f"could not decide this in time: {x.text}"))
     return out
 

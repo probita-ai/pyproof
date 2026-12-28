@@ -79,7 +79,7 @@ In a GitHub workflow, this does both `check` and, on pull requests, `diff`:
 
 ```yaml
 - uses: actions/checkout@v7
-- uses: probita-ai/pyproven@v0.2.1
+- uses: probita-ai/pyproven@v0.2.2
   with:
     paths: src
 ```
@@ -132,4 +132,4 @@ uv venv && uv pip install -e . pytest
 
 `tests/fuzz.py` and `tests/fuzz_values.py` write random functions, run them, and report any proof that a real run contradicts.
 
-To release, change the version in `pyproject.toml`, `action.yml` and the workflow example above on a branch, merge it, then push a tag such as `v0.2.1` from `main`. A workflow runs the tests and publishes that version to PyPI.
+To release, change the version in `pyproject.toml`, `action.yml` and the workflow example above on a branch, merge it, then push a tag such as `v0.2.2` from `main`. A workflow runs the tests and publishes that version to PyPI.
