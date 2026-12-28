@@ -59,7 +59,7 @@ The contracts do nothing when your program runs, but Python still works out what
 - Every index is in the list or text, and every key is in the dict. Negative indexes count from the end, as in Python
 - Nothing that may be `None` is used as if it were not
 - A list, dict or set changes only if the contract says so, also when it has two names
-- Errors are raised exactly when `raises` says so, and callers never cause one
+- Errors are raised exactly when `raises` says so. A caller either never causes one, or says that it raises it too
 - Nothing is divided by zero. `//` and `%` round down, as in Python
 - `requires` can be met by some input, and `ensures` says something
 
@@ -81,7 +81,7 @@ In a GitHub workflow, this does both `check` and, on pull requests, `diff`:
 
 ```yaml
 - uses: actions/checkout@v7
-- uses: probita-ai/pyproven@v0.2.2
+- uses: probita-ai/pyproven@v0.3.0
   with:
     paths: src
 ```
@@ -104,16 +104,16 @@ from pyproven.std.lists import index_of, swap
 ## What it supports
 
 - `int`, `bool`, `str`, `float`, `list`, `dict`, `set`, `tuple[int, str]`, `int | None`, and classes with `@dataclass(frozen=True)`, all with type annotations
-- `if`, `while`, `for` over a `range`, a list, a text or `enumerate(...)`, `break`, `continue`, `return`, `assert`, `raise`
+- `if`, `while`, `for` over a `range`, a list, a text, a dict, a set, `d.items()`, `d.values()` or `enumerate(...)`, `break`, `continue`, `return`, `assert`, `raise`
 - Arithmetic, comparisons, `and`, `or`, `not`, `in`, `a if c else b`, slices, f-strings, `[f(x) for x in xs]` without `if`
-- `len`, `abs`, `min`, `max`, `str`, and copies with `list(xs)`, `dict(d)`, `set(s)` or `.copy()`
+- `len`, `abs`, `min`, `max`, `str`, `list(d)` for the keys of a dict or set, and copies with `list(xs)`, `dict(d)`, `set(s)` or `.copy()`
 - On lists: `append`, `extend`, `pop()`, `clear`, `xs[i] = x`, `+=`. On dicts: `d[k] = v`, `del d[k]`, `get`, `pop`, `clear`. On sets: `add`, `remove`, `discard`, `clear`
 - On texts: `startswith`, `endswith`, `find`, `removeprefix`, `removesuffix`
 - Calls to functions with contracts in the same file and in `pyproven.std`
 
 Anything else is refused with the line it is on. It is never guessed.
 
-Not supported yet: `try`, classes that change, functions as arguments, generic functions, `async`, calls to other files, going through a dict or set with `for`, comparing texts with `<`, and changing a list inside a list. A whole number and a float can't be mixed, except for numbers written in the code, as in `x / 2`.
+Not supported yet: `try`, classes that change, functions as arguments, generic functions, `async`, calls to other files, comparing texts with `<`, and changing a list inside a list. A whole number and a float can't be mixed, except for numbers written in the code, as in `x / 2`.
 
 ## Limits
 
@@ -121,6 +121,7 @@ Not supported yet: `try`, classes that change, functions as arguments, generic f
 - A list, dict or set in `modifies` must not also be passed as another argument, or be inside one. Calls in checked functions are proved not to
 - Characters above U+2FFFF are not covered
 - Turning whole numbers of more than 4300 digits into text raises an error in Python, which is not covered
+- The order of a dict or set is taken as unknown, also where Python keeps it
 - Running out of memory or stack is not covered
 - Code that replaces a function or a builtin while the program runs is not always seen. The plain ways of doing so in the same file are refused
 - A list must not be changed by another thread during a call
@@ -136,4 +137,4 @@ uv venv && uv pip install -e . pytest
 
 `python scripts/site.py` writes the documentation to `site/`. It is made from this file and from the library, and published on each push to `main`.
 
-To release, change the version in `pyproject.toml`, `action.yml` and the workflow example above on a branch, merge it, then push a tag such as `v0.2.2` from `main`. A workflow runs the tests and publishes that version to PyPI.
+To release, change the version in `pyproject.toml`, `action.yml` and the workflow example above on a branch, merge it, then push a tag such as `v0.3.0` from `main`. A workflow runs the tests and publishes that version to PyPI.

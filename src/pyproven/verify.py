@@ -223,8 +223,10 @@ class Run(Expressions):
                 self.prove("key", f"{ast.unparse(target.slice)} is in {ast.unparse(target.value)}", s, part(v.t, now, 0)[k], st)
                 self.write(v, self.without_key(v.t, now, k), s, st)
             case ast.Assert():
-                before = dict(st.heap)
+                before, ends = dict(st.heap), len(self.exits)
                 test = self.truth(s.test, st)
+                if len(self.exits) > ends:
+                    raise Unsupported(s, "this assert can end in an error that the function promises, which `python -O` would leave out; make the call before it")
                 if any(not st.heap[i].eq(e) for i, e in before.items()):
                     raise Unsupported(s, "this assert changes something, which `python -O` would leave out; do that before it")
                 self.prove("assert", ast.unparse(s.test), s, test, st)
@@ -406,7 +408,7 @@ class Run(Expressions):
         given: set[str] = set()
         if isinstance(s, ast.For):
             span = self.span(s.target, s.iter, st)
-            own = {n for n in (span.counter, span.item) if n}
+            own = span.variables()
             # The loop sets these each time round, so giving them other values in between makes no difference to it.
             given = names & own
             names -= own
@@ -480,7 +482,7 @@ class Run(Expressions):
         ends = [after]
         for kind, x in self.block(body, inside):
             if span and span.source is not None and not x.heap[span.source].eq(base[span.source]):
-                raise Unsupported(s, "this changes the list that the loop goes through")
+                raise Unsupported(s, "this changes the list, dict or set that the loop goes through")
             if kind == "break":
                 ends.append(x)
                 continue
@@ -571,15 +573,27 @@ class Run(Expressions):
                     with self.silently():
                         claim = self.contract(x, st)
                     self.prove("requires", f"{ast.unparse(x)}, needed by {name}", e, claim, st)
-                for error, x in g.raises:
-                    with self.silently():
-                        when = self.contract(x, st)
-                    self.prove("raises", f"{name} does not raise {error}: {ast.unparse(x)}", e, z3.Not(when), st)
+                # First of all, since a call that ends in an error has to get there too.
                 if g is self.f and g.decreases:
                     with self.silently():
                         now = self.measure(g.decreases, st)
                     assert self.start is not None
                     self.prove("decreases", f"{ast.unparse(g.decreases)}, for the call to {name}", e, z3.And(self.start >= 0, now < self.start), st)
+                for error, x in g.raises:
+                    with self.silently():
+                        when = self.contract(x, st)
+                    mine = [w for n, w in self.throws if n == error]
+                    if mine:
+                        # The error passes through, which must be when this function says that it raises it.
+                        end = st.fork(when)
+                        # What it leaves in the things it changes is not known then.
+                        end.abstract |= bool(g.modifies)
+                        self.ended(end, None, error)
+                        allowed = z3.And(z3.Or(*mine), *[z3.Not(w) for n, w in self.throws if n != error])
+                        self.prove("raises", f"{name} only raises {error} when this function should: {ast.unparse(x)}", e, z3.Implies(when, allowed), st)
+                        st.facts.append(z3.Not(when))
+                    else:
+                        self.prove("raises", f"{name} does not raise {error}: {ast.unparse(x)}", e, z3.Not(when), st)
                 before = dict(st.heap)
                 for n in g.modifies:
                     v = args[n]

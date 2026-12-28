@@ -33,6 +33,12 @@ class Span:
     get: Callable[[z3.ArithRef], V] | None = None
     # The list it goes through, which must stay as it is.
     source: int | None = None
+    # With `for k, v in d.items()`, the second variable.
+    also: str | None = None
+    get_also: Callable[[z3.ArithRef], V] | None = None
+
+    def variables(self) -> set[str]:
+        return {n for n in (self.counter, self.item, self.also) if n}
 
 
 class Expressions(Values):
@@ -335,7 +341,7 @@ class Expressions(Values):
     # ---- going through things ----
 
     def round(self, s: Span, i: z3.ArithRef) -> dict[str, Value]:
-        return ({s.counter: V(INT, i)} if s.counter else {}) | ({s.item: s.get(i)} if s.item and s.get else {})
+        return ({s.counter: V(INT, i)} if s.counter else {}) | ({s.item: s.get(i)} if s.item and s.get else {}) | ({s.also: s.get_also(i)} if s.also and s.get_also else {})
 
     def span(self, target: ast.expr, x: ast.expr, st: State) -> Span:
         if isinstance(x, ast.Call) and isinstance(x.func, ast.Name) and x.func.id in ("range", "enumerate"):
@@ -351,12 +357,51 @@ class Expressions(Values):
                 s = self.through(item, x.args[0], st)
                 s.counter = i
                 return s
+        elif isinstance(x, ast.Call) and isinstance(x.func, ast.Attribute) and x.func.attr in ("keys", "values", "items") and not x.args and not x.keywords:
+            return self.entries(target, x.func.attr, x.func.value, st)
         elif isinstance(target, ast.Name):
             return self.through(target.id, x, st)
-        raise Unsupported(x, f"only range(n), range(a, b), enumerate(xs), lists and texts can be gone through: {ast.unparse(x)}")
+        raise Unsupported(x, f"only range(n), range(a, b), enumerate(xs), lists, texts, dicts and sets can be gone through: {ast.unparse(x)}")
+
+    def entries(self, target: ast.expr, what: str, x: ast.expr, st: State) -> Span:
+        """`for k in d.keys()`, `for v in d.values()` and `for k, v in d.items()`."""
+        v = self.ev(x, st)
+        names = [target] if what != "items" else target.elts if isinstance(target, ast.Tuple) else []
+        ids = [n.id for n in names if isinstance(n, ast.Name)]
+        if v.t.kind != "dict" or len(ids) != len(names) or len(ids) != (2 if what == "items" else 1) or len(set(ids)) != len(ids):
+            raise Unsupported(x, f"this is not supported: for {ast.unparse(target)} in {ast.unparse(x)}.{what}()")
+        now, order = self.look(v, st), self.ordered(v, x, st)
+        t = order.t
+        key = lambda i: part(t, order.e, 0)[i]  # noqa: E731
+        value = lambda i: V(v.t.args[1], part(v.t, now, 1)[key(i)], changeable(v.t.args[1]))  # noqa: E731
+        s = Span(z3.IntVal(0), size(t, order.e), None, ids[0], value if what == "values" else lambda i: V(t.args[0], key(i)), v.id if isinstance(v, Ref) else None)
+        if what == "items":
+            s.also, s.get_also = ids[1], value
+        return s
+
+    def ordered(self, v: Value, at: ast.AST, st: State) -> V:
+        """The keys of a dict or set as a list. Nothing is said about their order, only that each is there once."""
+        # In a contract, the order would have to be the same each time the contract is read.
+        self.code(at, "depend on the order of a dict or set; use all(...) or any(...) over it")
+        now, t = self.look(v, st), Type("list", (v.t.args[0],))
+        e = self.fresh("order", t, st)
+        items, n, has = part(t, e, 0), size(t, e), part(v.t, now, 0)
+        i, j, k = z3.Int(self.names("i")), z3.Int(self.names("j")), z3.Const(self.names("k"), sort(v.t.args[0]))
+        st.facts += [
+            n == size(v.t, now),
+            z3.ForAll([i], z3.Implies(z3.And(0 <= i, i < n), has[items[i]])),
+            z3.ForAll([i, j], z3.Implies(z3.And(0 <= i, i < j, j < n), items[i] != items[j])),
+            z3.ForAll([k], z3.Implies(has[k], z3.Exists([i], z3.And(0 <= i, i < n, items[i] == k)))),
+        ]
+        # Python picks the order, so an example may not be what a real run does.
+        st.abstract = True
+        return V(t, e)
 
     def through(self, name: str, x: ast.expr, st: State) -> Span:
         v = self.ev(x, st)
+        if v.t.kind in ("dict", "set"):
+            order = self.ordered(v, x, st)
+            return Span(z3.IntVal(0), size(order.t, order.e), None, name, lambda i: self.item(order.t, order.e, i), v.id if isinstance(v, Ref) else None)
         if v.t != STR and v.t.kind != "list":
             raise Unsupported(x, f"going through a {v.t} is not supported here")
         now = self.look(v, st)
@@ -637,6 +682,8 @@ class Expressions(Values):
             v = self.ev(e.args[0], st, hint)
             if v.t.kind == name:
                 return V(v.t, self.look(v, st), self.lent(v))
+            if name == "list" and v.t.kind in ("dict", "set"):
+                return self.ordered(v, e, st)
         raise Unsupported(e, f"this use of {name} is not supported: {ast.unparse(e)}")
 
     # ---- methods ----

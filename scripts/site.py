@@ -242,7 +242,7 @@ def page() -> str:
 <p>The solver doesn't run a loop. It needs to know what stays true on every round, which you say with <code>invariant</code>:</p>
 {code("loop")}
 <h3>Errors</h3>
-<p><code>raises</code> says exactly when an error is raised. Functions that call this one must prove that it isn't:</p>
+<p><code>raises</code> says exactly when an error is raised. Functions that call this one must prove that it isn't, or say that they raise it too:</p>
 {code("error")}"""),
         "results": ("Results", "<dl>" + "".join(f"<dt><code>{escape(a)}</code></dt><dd>{prose(b)}</dd>" for a, b in STATUSES) + "</dl><h3>What is checked</h3>" + readme("What it checks")),
         "commands": ("Commands and GitHub", readme("Commands")),

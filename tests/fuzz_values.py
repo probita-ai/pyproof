@@ -116,9 +116,9 @@ class Writer:
                     lambda: f"{r.choice(self.of('set[int]'))} == {go('set[int]')}", lambda: f"{r.choice(self.of('dict[str, int]'))} == {go('dict[str, int]')}",
                 ])()
             case "list[int]":
-                return r.choice([lambda: f"[{few('int')}]", lambda: f"({go(t)} + {go(t)})", lambda: f"{go(t)}[{go('int')}:{r.choice(['', go('int')])}]", lambda: f"list({go(t)})", lambda: f"{xs}.copy()", lambda: f"[v {r.choice('+-*')} {self.r.choice(['n', '2', 'len(s)'])} for v in {go(t)}]", lambda: f"copied({go(t)})", lambda: f"itself({go(t)})", lambda: f"[i * 2 for i in range({r.choice(['3', 'len(s)', 'n'])})]"])()
+                return r.choice([lambda: f"[{few('int')}]", lambda: f"({go(t)} + {go(t)})", lambda: f"{go(t)}[{go('int')}:{r.choice(['', go('int')])}]", lambda: f"list({go(t)})", lambda: f"{xs}.copy()", lambda: f"[v {r.choice('+-*')} {self.r.choice(['n', '2', 'len(s)'])} for v in {go(t)}]", lambda: f"copied({go(t)})", lambda: f"list({z})", lambda: f"[v + 1 for v in {d}.values()]", lambda: f"itself({go(t)})", lambda: f"[i * 2 for i in range({r.choice(['3', 'len(s)', 'n'])})]"])()
             case "list[str]":
-                return r.choice([lambda: f"[{few('str')}]", lambda: f"{go(t)}[{go('int')}:]", lambda: f"[v + s for v in {go(t)}]", lambda: f"list({go(t)})"])()
+                return r.choice([lambda: f"[{few('str')}]", lambda: f"{go(t)}[{go('int')}:]", lambda: f"[v + s for v in {go(t)}]", lambda: f"list({d})", lambda: f"list({go(t)})"])()
             case "dict[str, int]":
                 return r.choice([lambda: f"{{{go('str')}: {go('int')}, {go('str')}: {go('int')}}}", lambda: f"dict({d})", lambda: f"{d}.copy()"])()
             case "set[int]":
@@ -169,13 +169,13 @@ class Writer:
             elif k >= 14 and depth == 2:
                 self.n += 1
                 i, v = f"i{self.n}", f"w{self.n}"
-                kind = r.randrange(3)
-                head = [f"for {i} in range(2):", f"for {v} in {xs}:", f"for {i}, {v} in enumerate({xs}):"][kind]
+                kind = r.randrange(6)
+                head = [f"for {i} in range(2):", f"for {v} in {xs}:", f"for {i}, {v} in enumerate({xs}):", f"for {v} in {d}:", f"for {v}, {i} in {d}.items():", f"for {v} in {r.choice([z, d + '.values()'])}:"][kind]
                 before = dict(self.names)
-                self.names |= {} if kind == 1 else {i: "int"}
-                facts = [self.make("bool", 1), f"len({xs}) == len({r.choice(self.of('list[int]'))})", f"{xs} == old({r.choice(['xs', 'ys'])})", f"len({xs}) == {i if kind != 1 else 'n'}"]
+                self.names |= {i: "int"} if kind in (0, 2) else {}
+                facts = [self.make("bool", 1), f"len({xs}) == len({r.choice(self.of('list[int]'))})", f"{xs} == old({r.choice(['xs', 'ys'])})", f"len({xs}) == {i if kind in (0, 2) else 'n'}"]
                 out += [f"{pad}{head}", *[f"{pad}    invariant({f})" for f in r.sample(facts, r.randint(0, 2)) if ".pop" not in f and "push" not in f]]
-                self.names |= {v: "int"} if kind else {}
+                self.names |= {} if not kind else {v: "str"} if kind == 3 else {v: "str", i: "int"} if kind == 4 else {v: "int"}
                 out += self.block(pad + "    ", 1, True)
                 self.names = before
         return out or [f"{pad}pass"]
@@ -303,7 +303,7 @@ def main(argv: list[str] | None = None) -> int:
             out, after = run(source.replace("PROMISE", ""), inputs)
         except Skip:
             continue
-        except (IndexError, KeyError, ValueError, TypeError, ZeroDivisionError, UnboundLocalError, Broken) as e:
+        except (IndexError, KeyError, ValueError, TypeError, ZeroDivisionError, UnboundLocalError, RuntimeError, Broken) as e:
             failed = e
         true = [same(f"r[{i}]", v) for i, v in enumerate(out)] + [same(n, after[n]) for n in changed]
         claims = [(" and ".join(true) or "r[0] == r[0] + 0", failed is None)]
