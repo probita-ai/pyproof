@@ -1,0 +1,17 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 -m venv .venv && .venv/bin/pip install -q -e . "pytest>=8"
+      - run: .venv/bin/pytest -q
+      - run: .venv/bin/python tests/fuzz.py --count 100
+      - run: .venv/bin/pyproof check examples
