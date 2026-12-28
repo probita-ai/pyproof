@@ -1,0 +1,145 @@
+"""Finds contracts that promise less, or ask for more, than they did at another git revision."""
+
+from __future__ import annotations
+
+import ast
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .module import Function, Module, Report
+from .verify import check, makes_new
+
+NAMES = {"requires", "ensures", "modifies", "raises", "old"}
+WORDS = {"requires": "it now needs more from its callers", "raises": "it may now raise an error where it did not", "ensures": "it no longer promises this", "assert": "it no longer raises this"}
+
+
+@dataclass
+class Finding:
+    # "weaker" is certain. "review" could not be compared.
+    kind: str
+    message: str
+    example: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class Change:
+    name: str
+    line: int
+    findings: list[Finding] = field(default_factory=list)
+
+    @property
+    def status(self) -> str:
+        return "weaker" if any(f.kind == "weaker" for f in self.findings) else "review" if self.findings else "ok"
+
+
+def git(where: Path, *args: str) -> bytes:
+    done = subprocess.run(["git", *args], cwd=where, capture_output=True)
+    if done.returncode:
+        raise ValueError(f"git: {done.stderr.decode(errors='replace').strip()}")
+    return done.stdout
+
+
+def at_revision(paths: list[Path], ref: str) -> dict[Path, bytes]:
+    """The Python files under these paths as they were at a revision. The files on disk stay as they are."""
+    out: dict[Path, bytes] = {}
+    for p in (p.resolve() for p in paths):
+        where = p if p.is_dir() else p.parent
+        while not where.exists():
+            where = where.parent
+        top = Path(git(where, "rev-parse", "--show-toplevel").decode().rstrip("\n")).resolve()
+        # Resolved first, so that a value starting with a dash is never read as an option.
+        commit = git(where, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").decode().strip()
+        names = git(top, "ls-tree", "-r", "-z", "--name-only", "--full-tree", commit).decode(errors="surrogateescape").split("\0")
+        for name in names:
+            file = top / name
+            if not name.endswith(".py") or not (file == p or p in file.parents):
+                continue
+            if any(x.startswith(".") for x in file.relative_to(p).parts):
+                continue
+            out[file] = git(top, "show", f"{commit}:{name}")
+        if not any(f == p or p in f.parents for f in out):
+            # Nothing to compare is fine for new files, but not for a mistyped path.
+            low = str(p).casefold()
+            if not p.exists() or any(f"{str(top / n).casefold()}/".startswith(low + "/") for n in names if n.endswith(".py")):
+                raise ValueError(f"no Python files at {p}, now or at {ref}; check the path and its letter case")
+    return out
+
+
+def plain(m: Module, reports: list[Report]) -> dict[str, Report]:
+    """The functions at the top level. A method can have the same name as one of them."""
+    return {r.name: r for r in reports if r.name in m.reports and m.reports[r.name].line == r.line}
+
+
+def compare(before: bytes, now: bytes | None, timeout: int) -> list[Change]:
+    """What happened to each function that had a contract."""
+    old, new = Module(before), Module(now if now is not None else b"")
+    was = plain(old, check(before, timeout))
+    has = plain(new, check(now, timeout)) if now is not None else {}
+    out = []
+    for name in sorted(was, key=lambda n: was[n].line):
+        c = Change(name, has[name].line if name in has else 1)
+        out.append(c)
+        if name not in has:
+            c.findings.append(Finding("weaker", "the function or its contract is gone"))
+            continue
+        f, g = old.functions.get(name), new.functions.get(name)
+        if not f or not g:
+            why = was[name].message if not f else has[name].message
+            c.findings.append(Finding("review", f"cannot compare: {why}"))
+            continue
+        if has[name].status != "verified":
+            c.findings.append(Finding("review", f"it is {has[name].status} now, so its contract cannot be relied on"))
+        if was[name].terminates and has[name].status == "verified" and not has[name].terminates:
+            c.findings.append(Finding("weaker", "it is no longer proved that it always ends"))
+        if makes_new(f) and not makes_new(g):
+            c.findings.append(Finding("weaker", "what it returns may now be one of its arguments, or be shared with one"))
+        c.findings += [Finding("weaker", f"it may now change `{x}`") for x in g.modifies if x not in f.modifies and x in f.params]
+        used = {r for r in {**old.records, **new.records} if old.records.get(r) != new.records.get(r) or old.defaults.get(r, {}).keys() != new.defaults.get(r, {}).keys() or any(ast.dump(v) != ast.dump(new.defaults[r][k]) for k, v in old.defaults.get(r, {}).items())}
+        mentioned = {n.id for n in ast.walk(f.node) if isinstance(n, ast.Name)}
+        if ast.unparse(f.node.args) != ast.unparse(g.node.args) or f.ret != g.ret or used & mentioned:
+            c.findings.append(Finding("review", "its parameters, its result or a class it uses changed, so the contracts cannot be compared"))
+            continue
+        if not any(x.kind == "weaker" and "may now change" in x.message for x in c.findings):
+            c.findings += stand_in(now or b"", new, f, g, timeout)
+    return out
+
+
+def stand_in(source: bytes, new: Module, f: Function, g: Function, timeout: int) -> list[Finding]:
+    """Proves that the new function can be used wherever the old one was: the old contract, with a call to the new function as its body."""
+    name = f"{f.node.name}__before"
+    out = []
+    contracts = [s for s in f.node.body if isinstance(s, ast.Expr) and s not in f.body and not isinstance(s.value, ast.Constant)]
+    # Whether it ends is compared apart from this.
+    contracts = [s for s in contracts if not ast.unparse(s).startswith("decreases(")]
+    body: list[ast.stmt] = []
+    for error, when in f.raises:
+        same = [w for e, w in g.raises if e == error]
+        if not same:
+            out.append(Finding("weaker", f"it no longer raises {error}"))
+            continue
+        still: ast.expr = same[0] if len(same) == 1 else ast.BoolOp(ast.Or(), same)
+        others = [ast.UnaryOp(ast.Not(), w) for e, w in g.raises if e != error]
+        still = ast.BoolOp(ast.And(), [still, *others]) if others else still
+        body.append(ast.If(when, [ast.Assert(still, None), ast.Raise(ast.Name(error, ast.Load()), None)], []))
+    if out:
+        return out
+    a = f.node.args
+    call = ast.Call(ast.Name(f.node.name, ast.Load()), [ast.Name(p.arg, ast.Load()) for p in [*a.posonlyargs, *a.args]], [ast.keyword(p.arg, ast.Name(p.arg, ast.Load())) for p in a.kwonlyargs])
+    body.append(ast.Return(call) if f.ret.kind != "None" else ast.Expr(call))
+    wrapper = ast.FunctionDef(name=name, args=a, body=[*contracts, *body], decorator_list=[], returns=f.node.returns, type_params=[])
+    used = {n.func.id for s in contracts for n in ast.walk(s) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in NAMES}
+    lines = [f"from pyproven import {n}" for n in sorted(used - new.contracts)]
+    tree = ast.parse(source)
+    tree.body += [*ast.parse("\n".join(lines)).body, wrapper]
+    text = ast.unparse(ast.fix_missing_locations(tree))
+    r = next(r for r in check(text, timeout, only={name}) if r.name == name)
+    if r.status == "unsupported":
+        return [Finding("review", f"cannot compare: {r.message}")]
+    for x in r.failures:
+        if x.reason in ("trivial", "contradiction"):
+            continue
+        what = f"{WORDS.get(x.kind, x.kind)}: {x.text.removesuffix(f', needed by {f.node.name}')}"
+        out.append(Finding("weaker", what, x.example) if x.reason == "false" else Finding("review", f"could not decide this in time: {x.text}"))
+    return out
+

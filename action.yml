@@ -1,0 +1,39 @@
+name: pyproven
+description: Prove Python contracts, and stop pull requests that weaken them.
+branding: { icon: check-circle, color: green }
+inputs:
+  paths:
+    description: Files or folders to check, separated by spaces.
+    default: .
+  diff:
+    description: On pull requests, also fail if a contract is weaker than on the base branch.
+    default: "true"
+  version:
+    description: pyproven version to run.
+    default: 0.2.0
+runs:
+  using: composite
+  steps:
+    - name: Install pyproven
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        # -I, so that a file named venv.py in the checkout is not run instead.
+        python3 -I -m venv "$RUNNER_TEMP/pyproven"
+        "$RUNNER_TEMP/pyproven/bin/pip" install -q "pyproven==$VERSION"
+    - name: Check contracts
+      shell: bash
+      env:
+        PATHS: ${{ inputs.paths }}
+      # Unquoted on purpose: PATHS can hold several.
+      run: '"$RUNNER_TEMP/pyproven/bin/pyproven" check $PATHS --github'
+    - name: Compare contracts with the base branch
+      if: ${{ inputs.diff == 'true' && github.event_name == 'pull_request' && !cancelled() }}
+      shell: bash
+      env:
+        PATHS: ${{ inputs.paths }}
+        BASE: ${{ github.event.pull_request.base.sha }}
+      run: |
+        git cat-file -e "$BASE^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$BASE"
+        "$RUNNER_TEMP/pyproven/bin/pyproven" diff $PATHS --base "$BASE" --github
