@@ -16,3 +16,13 @@ jobs:
       - run: .venv/bin/python tests/fuzz.py --count 100
       - run: .venv/bin/python tests/fuzz_values.py --count 60
       - run: .venv/bin/pyproven check examples
+  # The action as others use it. The version is one that is on PyPI, so this also works before a release.
+  action:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./
+        with:
+          paths: examples src/pyproven/std
+          version: 0.2.1
