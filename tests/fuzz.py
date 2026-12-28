@@ -1,4 +1,4 @@
-"""Writes random functions, runs them on every small input, and compares that with what pyproof says.
+"""Writes random functions, runs them on every small input, and compares that with what pyproven says.
 
     python tests/fuzz.py --seed 1 --count 200
 
@@ -14,7 +14,7 @@ import random
 from collections.abc import Callable
 from typing import Any
 
-from pyproof.verify import check
+from pyproven.verify import check
 
 PARAMS = {"p": range(-3, 4), "q": range(-3, 4), "c": (False, True), "xs": [list(x) for n in range(3) for x in itertools.product((-1, 0, 2), repeat=n)]}
 LIMITS = """    requires(-3 <= p <= 3 and -3 <= q <= 3)
@@ -27,7 +27,7 @@ class Skip(Exception):
 
 
 class Broken(Exception):
-    """Something pyproof should have noticed."""
+    """Something pyproven should have noticed."""
 
 
 class Writer:
@@ -139,7 +139,7 @@ def load(source: str) -> Callable[..., Any]:
         return range(*args)
 
     env: dict[str, Any] = {"range": limited, "needed": needed, "requires": requires, "ensures": lambda f: None, "invariant": invariant, "decreases": lambda n: None}
-    exec("\n".join(x for x in source.splitlines() if not x.startswith("from pyproof")), env)
+    exec("\n".join(x for x in source.splitlines() if not x.startswith("from pyproven")), env)
 
     def run(*args: Any) -> Any:
         steps[0] = 0
@@ -184,7 +184,7 @@ def main(argv: list[str] | None = None) -> int:
         low, high = (min(good), max(good)) if good else (0, 0)
         # The first is true exactly when nothing else goes wrong. The others are not.
         for promise, true in ((f"{low} <= r <= {high}", True), (f"r > {low}", False), (f"r != {rng.choice(good) if good else 0}", False)):
-            source = "from pyproof import decreases, ensures, invariant, requires\n\n\n" + body.replace("PROMISE", f"lambda r: {promise}")
+            source = "from pyproven import decreases, ensures, invariant, requires\n\n\n" + body.replace("PROMISE", f"lambda r: {promise}")
             try:
                 reports = {r.name: r for r in check(source, 3000)}
             except Exception as e:

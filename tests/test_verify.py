@@ -4,10 +4,10 @@ from pathlib import Path
 
 import pytest
 
-from pyproof.cli import main
-from pyproof.verify import check
+from pyproven.cli import main
+from pyproven.verify import check
 
-HEAD = "from pyproof import decreases, ensures, invariant, requires\n"
+HEAD = "from pyproven import decreases, ensures, invariant, requires\n"
 
 
 def wrong(source: str, head: str = HEAD) -> list[str]:
@@ -294,7 +294,7 @@ def ok_id(n: int) -> int:
 """) == []
 
 
-@pytest.mark.parametrize("line", ["import pyproof", "import pyproof as p", "from pyproof import ensures as e", "from pyproof import *"])
+@pytest.mark.parametrize("line", ["import pyproven", "import pyproven as p", "from pyproven import ensures as e", "from pyproven import *"])
 def test_imports_that_would_hide_contracts(line: str) -> None:
     with pytest.raises(ValueError, match="import contracts by name"):
         check(line)
@@ -398,7 +398,7 @@ def f(x: int) -> int:
     return x
 """)
     assert [(r.name, r.status) for r in reports] == [("f", "unsupported"), ("g", "unsupported"), ("f", "verified")]
-    for text in ("try:\n    from pyproof import ensures\nexcept ImportError: pass", "def f(x: int) -> int:\n    from pyproof import ensures\n    return x"):
+    for text in ("try:\n    from pyproven import ensures\nexcept ImportError: pass", "def f(x: int) -> int:\n    from pyproven import ensures\n    return x"):
         with pytest.raises(ValueError, match="import contracts by name"):
             check(text)
 

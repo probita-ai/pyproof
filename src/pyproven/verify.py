@@ -168,11 +168,11 @@ class Module:
             if isinstance(s, ast.ImportFrom):
                 star |= any(a.name == "*" for a in s.names)
             # Contracts under another name would be missed, and a missed contract looks like a passed one.
-            renamed = isinstance(s, ast.ImportFrom) and s.module == "pyproof" and (s not in self.tree.body or any(a.asname not in (None, a.name) or a.name == "*" for a in s.names))
-            if renamed or (isinstance(s, ast.Import) and any(a.name.split(".")[0] == "pyproof" for a in s.names)):
-                raise ValueError(f"line {s.lineno}: import contracts by name at the top level of the file, as in `from pyproof import requires, ensures`")
+            renamed = isinstance(s, ast.ImportFrom) and s.module == "pyproven" and (s not in self.tree.body or any(a.asname not in (None, a.name) or a.name == "*" for a in s.names))
+            if renamed or (isinstance(s, ast.Import) and any(a.name.split(".")[0] == "pyproven" for a in s.names)):
+                raise ValueError(f"line {s.lineno}: import contracts by name at the top level of the file, as in `from pyproven import requires, ensures`")
         for s in self.tree.body:
-            if isinstance(s, ast.ImportFrom) and s.module == "pyproof" and s.level == 0:
+            if isinstance(s, ast.ImportFrom) and s.module == "pyproven" and s.level == 0:
                 self.contracts |= {a.name for a in s.names if a.name in CONTRACTS and a.asname in (None, a.name)}
         for s in self.tree.body:
             if isinstance(s, ast.FunctionDef) and self.has_contract(s):
@@ -255,7 +255,7 @@ class Module:
 
     def contract_name(self, node: ast.AST, name: str, f: Function) -> None:
         if name not in self.contracts or self.bound[name] != 1 or name in f.local:
-            raise Unsupported(node, f"`{name}` must be the one imported from pyproof")
+            raise Unsupported(node, f"`{name}` must be the one imported from pyproven")
 
     def check(self, timeout: int = 10_000) -> list[Report]:
         runs = {name: Run(self, f, self.reports[name], timeout) for name, f in self.functions.items()}

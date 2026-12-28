@@ -1,6 +1,6 @@
-"""Functions that pyproof proves."""
+"""Functions that pyproven proves."""
 
-from pyproof import decreases, ensures, invariant, requires
+from pyproven import decreases, ensures, invariant, requires
 
 
 def clamp(x: int, lo: int, hi: int) -> int:

@@ -1,15 +1,15 @@
-# pyproof
+# pyproven
 
 Prove that Python functions keep their promises, for every input, with [Z3](https://github.com/Z3Prover/z3).
 
 ```
-pip install pyproof
+pip install pyproven
 ```
 
 **Early work:** it covers a small part of Python so far. It is the Python counterpart of [tsproof](https://github.com/probita-ai/tsproof).
 
 ```python
-from pyproof import ensures, requires
+from pyproven import ensures, requires
 
 def clamp(x: int, lo: int, hi: int) -> int:
     requires(lo <= hi)
@@ -18,7 +18,7 @@ def clamp(x: int, lo: int, hi: int) -> int:
 ```
 
 ```
-$ pyproof check examples
+$ pyproven check examples
 ✓ verified    clamp  2/2 goals, always ends  examples/basics.py:6
 ```
 
