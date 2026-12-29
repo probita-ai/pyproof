@@ -35,6 +35,8 @@ class Ref:
 
 
 Value = V | Ref
+# What Python raises where one of these goals fails.
+RAISED = {"key": "KeyError", "index": "IndexError", "division": "ZeroDivisionError"}
 NOTHING = V(NONE, z3.BoolVal(True))
 
 
@@ -47,9 +49,21 @@ class State:
     old: Heap | None = None
     # Set once a loop or call has replaced real values by whatever its contract allows.
     abstract: bool = False
+    # The names that stand for an error being handled, as in `except KeyError as e`.
+    errors: frozenset[str] = frozenset()
 
     def fork(self, *facts: z3.BoolRef) -> State:
-        return State(dict(self.env), [*self.facts, *facts], dict(self.heap), self.old, self.abstract)
+        return State(dict(self.env), [*self.facts, *facts], dict(self.heap), self.old, self.abstract, self.errors)
+
+
+@dataclass
+class Frame:
+    """A `try` whose body is being run."""
+
+    # The errors that each handler takes.
+    handlers: list[list[str]]
+    # The handler, the error, and how things were when it was raised.
+    found: list[tuple[int, str, State]] = field(default_factory=list)
 
 
 class NeedsTracking(Exception):
@@ -75,6 +89,7 @@ class Values:
     m: Module
     f: Function
     local: set[str]
+    frames: list[Frame]
 
     def __init__(self, f: Function, report: Report, timeout: int, dry: bool = False) -> None:
         self.f, self.report, self.timeout = f, report, timeout
@@ -212,7 +227,13 @@ class Values:
         if self.quiet and not self.probing:
             # The contract is read again where it is relied on. That reading it cannot fail was proved where it is written.
             st.facts.append(claim)
-        if self.quiet or self.dry:
+        if self.quiet:
+            return
+        # What a contract, all(...) or [...] works out must not fail, even inside `try`.
+        if self.frames and kind in RAISED and not self.pure and self.caught(RAISED[kind], st.fork(z3.Not(claim)), at):
+            st.facts.append(claim)
+            return
+        if self.dry:
             return
         self.report.goals += 1
         s = z3.Solver()
@@ -246,6 +267,10 @@ class Values:
                 failure.abstract |= any("?" == x for x in failure.example.values())
             self.report.failures.append(failure)
         st.facts.append(claim)
+
+    def caught(self, error: str, st: State, at: ast.AST) -> bool:
+        """Whether a handler of this function takes this error, which then goes on from this state."""
+        raise NotImplementedError
 
     def length(self, v: Value) -> z3.ArithRef | None:
         from .types import STR, size
