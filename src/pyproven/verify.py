@@ -39,17 +39,18 @@ class Exit:
 class InMessage(ast.NodeTransformer):
     """Puts a text that is not known where the message of one error writes out another one, which cannot fail."""
 
-    # Not a name that code can have.
-    TEXT = "the text of an error"
-
     def __init__(self, names: set[str], usable: Callable[[ast.AST, str], None]) -> None:
         self.names, self.usable = names, usable
+        # One for each place, since `str(e)` and `repr(e)` are not the same.
+        self.texts: list[str] = []
 
     def is_error(self, n: ast.AST) -> bool:
         return isinstance(n, ast.Name) and n.id in self.names
 
     def text(self, n: ast.expr) -> ast.expr:
-        return ast.copy_location(ast.Name(self.TEXT, ast.Load()), n)
+        # Not a name that code can have.
+        self.texts.append(f"the text of an error {len(self.texts)}")
+        return ast.copy_location(ast.Name(self.texts[-1], ast.Load()), n)
 
     def visit_FormattedValue(self, n: ast.FormattedValue) -> ast.AST:
         if self.is_error(n.value) and n.format_spec is None:
@@ -411,9 +412,13 @@ class Run(Expressions):
                 for a in x.args:
                     if isinstance(a, ast.Name) and a.id in named:
                         continue
-                    st.env[InMessage.TEXT] = V(STR, self.fresh("text", STR, st))
-                    self.ev(InMessage(named, lambda n, f: self.builtin(n, f, st)).visit(deepcopy(a)), st)
-                    del st.env[InMessage.TEXT]
+                    message = InMessage(named, lambda n, f: self.builtin(n, f, st))
+                    a = message.visit(deepcopy(a))
+                    for t in message.texts:
+                        st.env[t] = V(STR, self.fresh("text", STR, st))
+                    self.ev(a, st)
+                    for t in message.texts:
+                        del st.env[t]
         if self.caught(error, st, s):
             return
         whens = [when for n, when in self.throws if n == error]
@@ -777,7 +782,7 @@ def makes_new(g: Function) -> bool:
             changed = False
             for f in unsure:
                 new = f.home.project.makes_new
-                if new[f] and not Run(f, Report(f.node.name, 0), 0, dry=True).go().new:
+                if new[f] and not Run(f, Report(f.node.name, 0), 1000, dry=True).go().new:
                     new[f] = False
                     changed = True
     return known[g]

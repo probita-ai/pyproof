@@ -521,6 +521,53 @@ def ok_use(d: dict[str, int], xs: list[int]) -> int:
 """) == []
 
 
+def test_texts_of_errors_differ() -> None:
+    """`str(e)` and `repr(e)` are two texts, and so are those of two errors."""
+    assert bad("""
+def bad_division_same(d: dict[str, int], k: str) -> int:
+    raises(ValueError, k not in d)
+    try:
+        return d[k]
+    except KeyError as e:
+        raise ValueError("missing" if len(str(e)) == len(repr(e)) else str(1 // 0))
+def bad_division_format(d: dict[str, int], k: str) -> int:
+    raises(ValueError, k not in d)
+    try:
+        return d[k]
+    except KeyError as e:
+        raise ValueError("missing" if f"{e}" == f"{e!r}" else str(1 // 0))
+def ok_both(d: dict[str, int], k: str) -> int:
+    raises(ValueError, k not in d)
+    try:
+        return d[k]
+    except KeyError as e:
+        raise ValueError(f"{e} {e!r}" + str(e))
+""") == []
+
+
+def test_hard_arithmetic_ends() -> None:
+    """Whether `pick` gives a new list is looked at with a time limit too."""
+    import subprocess
+    import sys
+
+    code = HEAD + """
+def pick(a: int, b: int, c: int, d: dict[int, int]) -> list[int]:
+    requires(a * a * a + b * b * b + c * c * c == 42)
+    ensures(lambda r: len(r) == 1)
+    try:
+        return [d[a]]
+    except KeyError:
+        return [0]
+def use(d: dict[int, int]) -> int:
+    ensures(lambda r: r == 2)
+    x = pick(1, 2, 3, d)
+    x.append(1)
+    return len(x)
+"""
+    # In a process of its own, so that a solver that does not stop fails the test.
+    subprocess.run([sys.executable, "-c", f"from pyproven.verify import check; check({code!r}, 500)"], check=True, timeout=30)
+
+
 CASES = """
 def f(xs: list[int], d: dict[int, int], a: int, b: int) -> tuple[int, int]:
     modifies(xs)
