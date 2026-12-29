@@ -8,7 +8,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .module import Function, Module, Report
-from .verify import check, makes_new
+from .project import Files, load
+from .verify import check, makes_new, prove
 
 NAMES = {"requires", "ensures", "modifies", "raises", "old"}
 WORDS = {"requires": "it now needs more from its callers", "raises": "it may now raise an error where it did not", "ensures": "it no longer promises this", "assert": "it no longer raises this"}
@@ -40,9 +41,38 @@ def git(where: Path, *args: str) -> bytes:
     return done.stdout
 
 
-def at_revision(paths: list[Path], ref: str) -> dict[Path, bytes]:
-    """The Python files under these paths as they were at a revision. The files on disk stay as they are."""
-    out: dict[Path, bytes] = {}
+class Revision(Files):
+    """The files of a repository as they were at a commit. The files on disk stay as they are."""
+
+    def __init__(self, top: Path, commit: str, names: list[str]) -> None:
+        super().__init__()
+        self.top, self.commit = top, commit
+        inside: dict[Path, set[str]] = {}
+        for name in names:
+            file = top / name
+            while file != top:
+                inside.setdefault(file.parent, set()).add(file.name)
+                file = file.parent
+        self.listed = {d: frozenset(n) for d, n in inside.items()}
+
+    def list(self, folder: Path) -> frozenset[str]:
+        return frozenset()
+
+    def real(self, path: Path) -> Path:
+        return path
+
+    def fetch(self, path: Path) -> bytes:
+        assert self.top
+        try:
+            return git(self.top, "show", f"{self.commit}:{path.relative_to(self.top).as_posix()}")
+        except ValueError as e:
+            raise OSError(str(e)) from None
+
+
+def at_revision(paths: list[Path], ref: str) -> dict[Path, Revision]:
+    """The Python files under these paths at a revision, each with the repository it was in."""
+    out: dict[Path, Revision] = {}
+    known: dict[tuple[Path, str], Revision] = {}
     for p in (p.resolve() for p in paths):
         where = p if p.is_dir() else p.parent
         while not where.exists():
@@ -51,13 +81,14 @@ def at_revision(paths: list[Path], ref: str) -> dict[Path, bytes]:
         # Resolved first, so that a value starting with a dash is never read as an option.
         commit = git(where, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").decode().strip()
         names = git(top, "ls-tree", "-r", "-z", "--name-only", "--full-tree", commit).decode(errors="surrogateescape").split("\0")
+        files = known.setdefault((top, commit), Revision(top, commit, [n for n in names if n]))
         for name in names:
             file = top / name
             if not name.endswith(".py") or not (file == p or p in file.parents):
                 continue
             if any(x.startswith(".") for x in file.relative_to(p).parts):
                 continue
-            out[file] = git(top, "show", f"{commit}:{name}")
+            out[file] = files
         if not any(f == p or p in f.parents for f in out):
             # Nothing to compare is fine for new files, but not for a mistyped path.
             low = str(p).casefold()
@@ -71,18 +102,16 @@ def plain(m: Module, reports: list[Report]) -> dict[str, Report]:
     return {r.name: r for r in reports if r.name in m.reports and m.reports[r.name].line == r.line}
 
 
-def compare(before: bytes, now: bytes | None, timeout: int) -> list[Change]:
+def compare(before: bytes, now: bytes | None, timeout: int, path: Path | None = None) -> list[Change]:
     """What happened to each function that had a contract."""
     try:
-        return changes(before, now, timeout)
+        return changes(load(before, path), load(now if now is not None else b"", path), now or b"", timeout)
     except RecursionError:
         raise ValueError("this file is too deeply nested") from None
 
 
-def changes(before: bytes, now: bytes | None, timeout: int) -> list[Change]:
-    old, new = Module(before), Module(now if now is not None else b"")
-    was = plain(old, check(before, timeout))
-    has = plain(new, check(now, timeout)) if now is not None else {}
+def changes(old: Module, new: Module, now: bytes, timeout: int) -> list[Change]:
+    was, has = plain(old, prove(old, timeout)), plain(new, prove(new, timeout))
     out = []
     for name in sorted(was, key=lambda n: was[n].line):
         c = Change(name, has[name].line if name in has else 1)
@@ -108,7 +137,7 @@ def changes(before: bytes, now: bytes | None, timeout: int) -> list[Change]:
             c.findings.append(Finding("review", "its parameters, its result or a class it uses changed, so the contracts cannot be compared"))
             continue
         if not any(x.kind == "weaker" and "may now change" in x.message for x in c.findings):
-            c.findings += stand_in(now or b"", new, f, g, timeout)
+            c.findings += stand_in(now, new, f, g, timeout)
     return out
 
 
@@ -143,7 +172,7 @@ def stand_in(source: bytes, new: Module, f: Function, g: Function, timeout: int)
     tree = ast.parse(source)
     tree.body += [*ast.parse("\n".join(lines)).body, wrapper]
     text = ast.unparse(ast.fix_missing_locations(tree))
-    r = next(r for r in check(text, timeout, only={name}) if r.name == name)
+    r = next(r for r in check(text, timeout, {name}, new.path, new.project.files) if r.name == name)
     if r.status == "unsupported":
         return [Finding("review", f"cannot compare: {r.message}")]
     for x in r.failures:

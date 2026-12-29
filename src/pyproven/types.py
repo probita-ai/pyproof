@@ -19,6 +19,8 @@ class Type:
     args: tuple[Type, ...] = ()
     name: str = ""
     fields: tuple[str, ...] = ()
+    # The file of a class, since two files can have classes with the same name.
+    home: str = ""
 
     def __str__(self) -> str:
         match self.kind:

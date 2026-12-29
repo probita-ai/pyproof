@@ -10,10 +10,13 @@ import warnings
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from functools import lru_cache
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .types import BOOL, FLOAT, INT, KEYS, NONE, STR, Type, changeable
+
+if TYPE_CHECKING:
+    from .project import Project
 
 CONTRACTS = {"requires", "ensures", "invariant", "decreases", "modifies", "raises"}
 BUILTINS = {"len", "abs", "min", "max", "range", "enumerate", "all", "any", "int", "bool", "str", "float", "list", "dict", "set", "tuple"}
@@ -50,7 +53,8 @@ class Report:
     message_line: int | None = None
 
 
-@dataclass
+# Told apart by which one it is, not by what is in it.
+@dataclass(eq=False)
 class Function:
     home: Module
     node: ast.FunctionDef
@@ -117,14 +121,24 @@ def bound_names(node: ast.AST) -> Iterator[str]:
         yield from bound_names(child)
 
 
-def patches(tree: ast.Module) -> ast.AST | None:
-    """Code that plainly changes functions or builtins behind their names. Not every way of doing so can be seen."""
-    functions = {s.name for s in tree.body if isinstance(s, (ast.FunctionDef, ast.ClassDef))}
+def root(n: ast.AST) -> str | None:
+    """The `a` of `a.b.c`."""
+    while isinstance(n, ast.Attribute):
+        n = n.value
+    return n.id if isinstance(n, ast.Name) else None
+
+
+def patches(tree: ast.Module, ours: set[str], outward: bool = False) -> ast.AST | None:
+    """Code that plainly changes functions or builtins behind their names. Not every way of doing so can be seen.
+
+    With `outward`, only what can change other files.
+    """
+    functions = ours if outward else {s.name for s in tree.body if isinstance(s, (ast.FunctionDef, ast.ClassDef))} | ours
     hidden = {"__code__", "__defaults__", "__kwdefaults__", "__globals__", "__builtins__"}
     for n in ast.walk(tree):
-        if isinstance(n, ast.Name) and n.id in ("globals", "exec", "__builtins__"):
+        if isinstance(n, ast.Name) and n.id in (("__builtins__",) if outward else ("globals", "exec", "__builtins__")):
             return n
-        if isinstance(n, ast.Attribute) and (n.attr in hidden or (not isinstance(n.ctx, ast.Load) and isinstance(n.value, ast.Name) and n.value.id in functions)):
+        if isinstance(n, ast.Attribute) and (n.attr in hidden or (not isinstance(n.ctx, ast.Load) and root(n) in functions)):
             return n
         # Giving something a new `__eq__` or the like can change a class under another name.
         if isinstance(n, ast.Attribute) and not isinstance(n.ctx, ast.Load) and n.attr.startswith("__") and n.attr.endswith("__") and n.attr != "__doc__":
@@ -136,17 +150,22 @@ def patches(tree: ast.Module) -> ast.AST | None:
         if isinstance(n, (ast.Import, ast.ImportFrom)) and ("builtins" in [a.name for a in n.names] or getattr(n, "module", None) == "builtins"):
             return n
         if isinstance(n, ast.Call) and isinstance(n.func, ast.Name):
-            if n.func.id in ("vars", "locals") and not n.args:
+            if n.func.id in ("vars", "locals") and not n.args and not outward:
                 return n
             if n.func.id in ("setattr", "delattr") and len(n.args) > 1 and isinstance(n.args[1], ast.Constant) and str(n.args[1].value).startswith("__"):
                 return n
-            if n.func.id in ("setattr", "delattr") and n.args and isinstance(n.args[0], ast.Name) and n.args[0].id in functions:
+            if n.func.id in ("setattr", "delattr") and n.args and root(n.args[0]) in functions:
                 return n
     return None
 
 
 class Module:
-    def __init__(self, source: str | bytes) -> None:
+    """One file. `Project` fills in what it imports, and then calls `prepare`, `read_classes` and `read_functions`."""
+
+    def __init__(self, source: str | bytes, project: Project, path: Path | None = None, library: bool = False) -> None:
+        self.project, self.path = project, path
+        # Whether this is a part of pyproven, whose functions are proved by its tests.
+        self.library = library
         self.tree = ast.parse(source)
         # Finds what Python only notices later, such as a `return` outside a function.
         with warnings.catch_warnings():
@@ -159,14 +178,25 @@ class Module:
         self.misplaced: list[Report] = []
         self.contracts: set[str] = set()
         self.records: dict[str, Type] = {}
-        # Filled in by the verifier: which functions only return lists, dicts and sets that they made.
-        self.makes_new: dict[str, bool] = {}
         self.defaults: dict[str, dict[str, ast.expr]] = {}
-        star = False
-        patch = patches(self.tree)
+        # Each name imported at the top level: the file it comes from, or why that is not known, and its name there.
+        self.imports: dict[str, tuple[Module | str, str]] = {}
+        # Why an imported name cannot be used.
+        self.unknown: dict[str, str] = {}
+        # Names that may stand for a file of this project, or something in one.
+        self.ours: set[str] = set()
+        # Files of a package that take the place of what its `__init__.py` gives the same name, once they are imported.
+        self.inside: set[str] = set()
+        # The files that run when this one is imported.
+        self.loads: set[Module] = set()
+        # What this does to other files, and why another file makes everything imported here uncertain.
+        self.outward: ast.AST | None = None
+        self.changed: str | None = None
+        self.star = False
+        self.patch: ast.AST | None = None
         for s in ast.walk(self.tree):
             if isinstance(s, ast.ImportFrom):
-                star |= any(a.name == "*" for a in s.names)
+                self.star |= any(a.name == "*" for a in s.names)
             # Contracts under another name would be missed, and a missed contract looks like a passed one.
             renamed = isinstance(s, ast.ImportFrom) and s.module == "pyproven" and (s not in self.tree.body or any(a.asname not in (None, a.name) or a.name == "*" for a in s.names))
             renamed |= isinstance(s, ast.ImportFrom) and (s.module or "").startswith("pyproven.") and any(a.name in CONTRACTS or a.name == "*" for a in s.names)
@@ -175,22 +205,32 @@ class Module:
         for s in self.tree.body:
             if isinstance(s, ast.ImportFrom) and s.module == "pyproven" and s.level == 0:
                 self.contracts |= {a.name for a in s.names if a.name in CONTRACTS | {"old"} and a.asname in (None, a.name)}
-            if isinstance(s, ast.ImportFrom) and s.level == 0 and (s.module or "").startswith("pyproven.std."):
-                library = standard(s.module or "")
-                for a in s.names:
-                    if library and a.asname in (None, a.name) and a.name in library.functions and self.bound[a.name] == 1:
-                        self.functions[a.name] = library.functions[a.name]
+
+    def prepare(self) -> None:
+        self.patch = patches(self.tree, self.ours)
+        self.outward = patches(self.tree, self.ours, outward=True)
+        for name in self.inside:
+            self.bound[name] += 1
+
+    def read_classes(self) -> bool:
+        """Whether this found any that were not known before."""
+        count = len(self.records)
         for s in self.tree.body:
-            if isinstance(s, ast.ClassDef) and not star and not patch:
+            if isinstance(s, ast.ClassDef) and s.name not in self.records and not self.star and not self.patch:
                 self.record(s)
+        return len(self.records) > count
+
+    def read_functions(self) -> None:
         for s in self.tree.body:
             if isinstance(s, ast.FunctionDef) and self.has_contract(s):
                 report = self.reports[s.name] = Report(s.name, s.lineno)
                 try:
-                    if star:
+                    if self.star:
                         raise Unsupported(s, "`from ... import *` could replace any name used here; import names one by one")
-                    if patch:
-                        raise Unsupported(patch, f"this can change what a function or builtin does: {ast.unparse(patch)}")
+                    if self.patch:
+                        raise Unsupported(self.patch, f"this can change what a function or builtin does: {ast.unparse(self.patch)}")
+                    if self.changed and self.path:
+                        self.steady(s)
                     self.functions[s.name] = self.read(s)
                 except Unsupported as e:
                     refuse(report, e)
@@ -199,6 +239,12 @@ class Module:
                 for f in inside or [s]:
                     self.misplaced.append(Report(getattr(f, "name", "<module>"), f.lineno))
                     refuse(self.misplaced[-1], Unsupported(f, "only plain functions at the top level of a file can have contracts" if inside else "contracts belong inside a function"))
+
+    def steady(self, at: ast.AST) -> None:
+        """Refuse if a file that runs with this one can change what is in it."""
+        for m in self.project.changers(self):
+            if self in self.project.running(m):
+                raise Unsupported(at, self.changed or "")
 
     def has_contract(self, node: ast.AST) -> bool:
         # A file that uses pyproven at all may have taken one of the names from somewhere else, which is then refused.
@@ -244,7 +290,7 @@ class Module:
                 return
             fields[s.target.id] = t
         if fields:
-            self.records[c.name] = Type("record", tuple(fields.values()), c.name, tuple(fields))
+            self.records[c.name] = Type("record", tuple(fields.values()), c.name, tuple(fields), str(self.path or ""))
             self.defaults[c.name] = defaults
 
     def default(self, x: ast.expr, t: Type) -> None:
@@ -290,6 +336,8 @@ class Module:
         raise Unsupported(at, f"this type is not supported: {ast.unparse(node)}")
 
     def read(self, f: ast.FunctionDef) -> Function:
+        if f.name in self.inside:
+            raise Unsupported(f, f"`{f.name}` is also the name of a file or folder in this package, which takes its place when it is imported")
         if self.bound[f.name] != 1:
             raise Unsupported(f, f"`{f.name}` is defined more than once")
         if f.decorator_list:
@@ -376,9 +424,3 @@ class Module:
 def refuse(report: Report, e: Unsupported) -> None:
     report.status, report.message, report.message_line = "unsupported", str(e), e.line
 
-
-@lru_cache(maxsize=None)
-def standard(name: str) -> Module | None:
-    """A module of proved functions that comes with pyproven. Its tests prove it, so callers only need the contracts."""
-    file = Path(__file__).parent / "std" / f"{name.removeprefix('pyproven.std.')}.py"
-    return Module(file.read_bytes()) if name.count(".") == 2 and file.is_file() else None

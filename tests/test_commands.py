@@ -140,7 +140,7 @@ def test_paths_and_texts_are_not_commands(tmp_path: Path, capsys: pytest.Capture
 def test_nothing_is_weaker_than_itself() -> None:
     root = Path(__file__).parent.parent
     files = [*(root / "examples").glob("*.py"), *(root / "src" / "pyproven" / "std").glob("*.py")]
-    found = [c for f in files for c in compare(f.read_bytes(), f.read_bytes(), 5000)]
+    found = [c for f in files for c in compare(f.read_bytes(), f.read_bytes(), 5000, f)]
     assert len(found) >= 55
     assert [(c.name, c.findings) for c in found if c.status != "ok"] == []
 

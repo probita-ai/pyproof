@@ -247,6 +247,7 @@ def page() -> str:
         "results": ("Results", "<dl>" + "".join(f"<dt><code>{escape(a)}</code></dt><dd>{prose(b)}</dd>" for a, b in STATUSES) + "</dl><h3>What is checked</h3>" + readme("What it checks")),
         "commands": ("Commands and GitHub", readme("Commands")),
         "supported": ("What it supports", readme("What it supports")),
+        "files": ("Other files", readme("Other files")),
         "limits": ("Limits", "<p>A proof relies on these:</p>" + readme("Limits")),
         "library": ("Use the library", f"""
 <p><code>pyproven.std</code> has {count} functions. Each is proved to do what its contract says and to always end, as long as what it requires holds. That is not checked when your program runs.</p>
@@ -258,7 +259,7 @@ index_of([4, 7], 7)  <i># 1</i>
 clamp(15, 0, 10)  <i># 10</i></pre>
 <p>Lists, dicts and sets here hold whole numbers, and keys are texts, because generic functions are not supported yet.</p>"""),
     }  # fmt: skip
-    first = ["start", "contracts", "results", "commands", "supported", "limits"]
+    first = ["start", "contracts", "results", "commands", "supported", "files", "limits"]
     section = lambda k: f'<section id="{k}" class="guide">\n<h2>{guide[k][0]}</h2>{guide[k][1]}\n</section>'  # noqa: E731
     return f"""<!DOCTYPE html>
 <html lang="en">
