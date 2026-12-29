@@ -124,8 +124,9 @@ from shop.prices import total
 
 Functions with contracts and frozen dataclasses can be imported by name, also with `as`, with a relative import such as `from .prices import total`, and through an `__init__.py`. A function from another file is proved in that file. If it isn't proved, what uses it is `conditional`.
 
-- Imports are looked up from the folder of the file, from each folder above it up to the one with `pyproject.toml`, `setup.py` or `.git`, and from `src` there
-- If more than one file fits, or none, using the name is refused. So is anything from a file that Python would load twice, as `shop.models` and as `src.shop.models`
+- Imports are looked up from the folder of the file, from each folder above it up to the one with `.git`, or else the last one with `pyproject.toml` or `setup.py`, and from `src` next to those
+- If more than one file fits, or none, using the name is refused. So is anything from a file that Python would load twice, as `shop.models` and as `src.shop.models`, or from a package that uses `__path__`
+- A function in an `__init__.py` can't have the name of a file or folder in that package, unless it comes from that file. Python replaces it when that file is imported
 - Imports must be at the top level of the file, not inside `if` or `try`
 
 ## Limits
@@ -136,8 +137,8 @@ Functions with contracts and frozen dataclasses can be imported by name, also wi
 - Turning whole numbers of more than 4300 digits into text raises an error in Python, which is not covered
 - The order of a dict or set is taken as unknown, also where Python keeps it
 - Running out of memory or stack is not covered
-- Code that replaces a function or a builtin while the program runs is not always seen. The plain ways of doing so are refused, in the file itself and in files that it imports from. Another file that does so is not noticed
-- An installed package with the same name as a file of the project is not seen. Python may use that one instead
+- Code that replaces a function or a builtin while the program runs is not always seen. The plain ways of doing so are refused, in the file itself and in the files of the project that run when it is imported. Any other file that does so is not noticed
+- An installed package, or a file in a folder that the program adds to `sys.path`, is not seen. If it has the same name as a file of the project, Python may use that one instead
 - A list must not be changed by another thread during a call
 
 ## Work on it

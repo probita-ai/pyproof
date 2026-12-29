@@ -58,6 +58,9 @@ class Revision(Files):
     def list(self, folder: Path) -> frozenset[str]:
         return frozenset()
 
+    def real(self, path: Path) -> Path:
+        return path
+
     def fetch(self, path: Path) -> bytes:
         assert self.top
         try:

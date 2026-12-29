@@ -18,7 +18,7 @@ from .module import Function, Module
 if TYPE_CHECKING:
     from .verify import Run
 
-TOP = {".git", "pyproject.toml", "setup.py", "setup.cfg"}
+TOP = {"pyproject.toml", "setup.py", "setup.cfg"}
 
 
 class Files:
@@ -47,6 +47,10 @@ class Files:
         except OSError:
             return frozenset()
 
+    def real(self, path: Path) -> Path:
+        """The file that a link stands for."""
+        return Path(os.path.realpath(path))
+
     def fetch(self, path: Path) -> bytes:
         return path.read_bytes()
 
@@ -64,6 +68,7 @@ class Project:
         # Which file imports from which, and the folder that the import started from if it was not a relative one.
         self.edges: list[tuple[Module, Module, Path | None]] = []
         self.twice: set[Module] = set()
+        self.closed: dict[Module, set[Module]] = {}
 
     def add(self, path: Path | None, source: str | bytes | None = None, library: bool = False) -> Module:
         """Read a file and those it imports from. Raises what Python or `Module` has to say about the file itself."""
@@ -89,7 +94,12 @@ class Project:
         todo = [first]
         while todo:
             m = todo.pop()
+            if m.path:
+                m.inside = {n for n in self.children(m.path) if n != "__init__"}
+                self.run(m, self.packages(m.path, None), todo)
             for s in ast.walk(m.tree):
+                if m.path and isinstance(s, (ast.Import, ast.ImportFrom)):
+                    self.run(m, self.started(m.path, s), todo)
                 if isinstance(s, ast.Import):
                     for a in s.names:
                         if m.path and self.is_ours(m.path, a.name.split(".")):
@@ -97,6 +107,8 @@ class Project:
                 if not isinstance(s, ast.ImportFrom) or (not s.level and s.module in ("pyproven", "__future__")):
                     continue
                 found = self.locate(m, s)
+                if (s.module or "").startswith("pyproven."):
+                    m.ours |= {a.asname or a.name for a in s.names}
                 if m.path and (isinstance(found, tuple) or (not s.level and self.is_ours(m.path, (s.module or "").split("."))) or s.level):
                     m.ours |= {a.asname or a.name for a in s.names}
                 # An import somewhere else may not have run, so what it gives a name is not certain.
@@ -105,15 +117,12 @@ class Project:
                 target: Module | str
                 if isinstance(found, tuple):
                     path, base = found
-                    if path not in self.modules:
-                        try:
-                            other = Module(self.files.read(path), self, path)
-                            self.modules[path] = other
-                            self.everything.append(other)
-                            todo.append(other)
-                        except (OSError, SyntaxError, ValueError, RecursionError) as e:
-                            self.modules[path] = e
-                    known = self.modules[path]
+                    known = self.read(path, todo)
+                    if m.path and path.parent == m.path.parent or path.name == "__init__.py":
+                        # `from .one import one` has already imported that file, so it does not take the place of `one` later.
+                        own = path.parent.name if path.name == "__init__.py" else path.stem
+                        if m.path and path in self.at(m.path.parent, [own]):
+                            m.inside -= {a.asname or a.name for a in s.names} & {own}
                     target = known if isinstance(known, Module) else f"{path.name} cannot be read: {known}"
                     if isinstance(target, Module):
                         self.edges.append((m, target, base))
@@ -122,17 +131,74 @@ class Project:
                 for a in s.names:
                     m.imports[a.asname or a.name] = (target, a.name)
 
+    def read(self, path: Path, todo: list[Module]) -> Module | Exception:
+        if path not in self.modules:
+            try:
+                m = Module(self.files.read(path), self, path)
+                self.modules[path] = m
+                self.everything.append(m)
+                todo.append(m)
+            except (OSError, SyntaxError, ValueError, RecursionError) as e:
+                self.modules[path] = e
+        return self.modules[path]
+
+    def run(self, m: Module, paths: list[Path], todo: list[Module]) -> None:
+        m.loads |= {x for p in paths if p.suffix == ".py" and isinstance(x := self.read(p, todo), Module)}
+
+    def children(self, path: Path) -> set[str]:
+        """What importing files of a package can give another value in its `__init__.py`."""
+        if path.name != "__init__.py":
+            return set()
+        names = self.files.names(path.parent)
+        return {n.split(".")[0] for n in names if n.endswith((".py", ".so", ".pyd"))} | {n for n in names if "." not in n and n != "__pycache__" and self.files.names(path.parent / n)}
+
+    def packages(self, path: Path, base: Path | None) -> list[Path]:
+        """The `__init__.py` files that Python runs before this one."""
+        out, folder = [], path.parent.parent if path.name == "__init__.py" else path.parent
+        while folder != base and folder != folder.parent and (base or "__init__.py" in self.files.names(folder)):
+            if "__init__.py" in self.files.names(folder):
+                out.append(folder / "__init__.py")
+            folder = folder.parent
+        return out
+
+    def started(self, path: Path, s: ast.Import | ast.ImportFrom) -> list[Path]:
+        """Every file that an import may run."""
+        level = s.level if isinstance(s, ast.ImportFrom) else 0
+        first = (s.module or "").split(".") if isinstance(s, ast.ImportFrom) and s.module else []
+        wanted = [first, *[[*first, a.name] for a in s.names]] if isinstance(s, ast.ImportFrom) else [a.name.split(".") for a in s.names]
+        if not level and wanted[-1][0] in {*sys.stdlib_module_names, "pyproven"}:
+            wanted = [w for w in wanted if w[0] not in {*sys.stdlib_module_names, "pyproven"}]
+        bases = self.folders(path) if not level else [[path.parent, *path.parent.parents][min(level, len(path.parents)) - 1]]
+        return [q for w in wanted for b in bases for p in self.at(b, w) for q in [p, *self.packages(p, b)]]
+
+    def running(self, m: Module) -> set[Module]:
+        """This file, and all that run when it is imported."""
+        if m not in self.closed:
+            seen, todo = {m}, [m]
+            while todo:
+                more = todo.pop().loads - seen
+                seen |= more
+                todo += more
+            self.closed[m] = seen
+        return self.closed[m]
+
+    def changers(self, m: Module) -> list[Module]:
+        return sorted((x for x in self.running(m) if x is not m and x.outward), key=lambda x: str(x.path))
+
     def folders(self, path: Path) -> list[Path]:
         """Where the imports of a file may start from: its own folder, those above it in the project, and `src`."""
         above = [path.parent, *path.parent.parents]
-        end = next((i for i, d in enumerate(above) if self.files.names(d) & TOP), None)
-        for top in (self.files.top, Path.cwd()):
-            if end is None and top in above:
-                end = above.index(top)
-        if end is None:
-            end = above.index(self.outside(path))
-        found = above[: end + 1]
-        return list(dict.fromkeys([*found, found[-1] / "src"]))
+        marked = [d for d in above if self.files.names(d) & TOP]
+        # A project can be inside another one, and Python may start in either.
+        repository = [d for d in above if ".git" in self.files.names(d)][:1]
+        for top in (self.files.top, *repository, *marked[-1:], Path.cwd(), self.outside(path)):
+            if top in above:
+                break
+        found = above[: above.index(top) + 1]
+        # Python starts in the folder of the file itself, not in that of a link to it.
+        real = self.files.real(path).parent
+        linked = [] if real == self.files.real(path.parent) else [real]
+        return list(dict.fromkeys([*found, *[d / "src" for d in found if d in marked or d == found[-1]], *linked]))
 
     def outside(self, path: Path) -> Path:
         """The folder that holds the package that a file is in."""
@@ -182,7 +248,16 @@ class Project:
             return f"there is no file for {name} in this project"
         if len(hits) > 1:
             return f"{name} could be {' or '.join(os.path.relpath(p, m.path.parent) for p, _ in hits[:3])}"
-        return hits[0] if hits[0][0].suffix == ".py" else f"{name} is not written in Python"
+        path, base = hits[0]
+        if path.suffix != ".py":
+            return f"{name} is not written in Python"
+        for p in self.packages(path, base):
+            try:
+                if b"__path__" in self.files.read(p):
+                    return f"{os.path.relpath(p, m.path.parent)} can change where the files of its package are"
+            except OSError:
+                return f"{os.path.relpath(p, m.path.parent)} cannot be read"
+        return path, base
 
     # ---- names ----
 
@@ -191,6 +266,10 @@ class Project:
         self.twice = self.under_two_names()
         for m in self.everything:
             m.prepare()
+        self.closed.clear()
+        for m in self.everything:
+            if others := self.changers(m):
+                m.changed = f"{others[0].path.name if others[0].path else ''}, which runs when this file is imported, can change what is in other files: {ast.unparse(others[0].outward or ast.Pass())}"
         # A class can have fields of a class from another file, in any order.
         more = True
         while more:
@@ -232,11 +311,15 @@ class Project:
             if (m, name) in seen:
                 return "these files import it from each other"
             seen.add((m, name))
+            if name in m.inside:
+                return f"`{name}` is also the name of a file or folder in {m.path.parent.name if m.path else 'a package'}"
             if m.bound[name] != 1:
                 return f"`{name}` is given another meaning in {m.path.name if m.path else 'this file'}"
             target, its = m.imports[name]
             if isinstance(target, str):
                 return target
+            if m.changed:
+                return m.changed
             where = target.path.name if target.path else "pyproven"
             if target in self.twice:
                 return f"{where} is imported under two names in these files, which gives Python two copies of it"
@@ -244,11 +327,6 @@ class Project:
                 return f"{where} uses `from ... import *`, which could replace any name in it"
             if target.patch:
                 return f"{where} can change what a function or builtin does: {ast.unparse(target.patch)}"
-            if target.path and target.path.name == "__init__.py" and self.at(target.path.parent, [its]):
-                # Importing the file of that name later puts it in the place of the function, unless that was done already.
-                inner = target.imports.get(its, ("", ""))[0]
-                if not isinstance(inner, Module) or inner.path not in self.at(target.path.parent, [its]):
-                    return f"`{its}` is also the name of a file in {target.path.parent.name}"
             m, name = target, its
         return m, name
 

@@ -173,3 +173,52 @@ def test_commands(tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatc
     assert main(["check", "."]) == 1
     out = capsys.readouterr().out
     assert "verified    one" in out and "unsupported use" in out and "error" in out and "lib.py cannot be read" in out
+
+
+NOOP = HEAD + "def noop() -> int:\n    ensures(lambda r: r == 0)\n    return 0\n"
+APP = "from shop import one\n" + USE
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        # A folder without `__init__.py` takes the place of the function too.
+        {"app.py": "from shop.one.x import noop\n" + APP, "shop/__init__.py": "from .impl import one\n", "shop/impl.py": ONE, "shop/one/x.py": NOOP},
+        # A file that changes another one, and runs with this one.
+        {"app.py": "from helpers import noop\nfrom lib import one\n" + USE, "lib.py": ONE, "helpers.py": "import lib\nlib.one = 3\n" + NOOP},
+        {"app.py": "from mid import x\nfrom lib import one\n" + USE, "lib.py": ONE, "mid.py": "def f():\n    import helpers\n", "helpers.py": "import lib\nlib.one = 3\n"},
+        {"app.py": "import helpers\nfrom lib import one\n" + USE, "lib.py": ONE, "helpers.py": "import lib as z\nsetattr(z, 'one', 3)\n"},
+        {"app.py": "from shop.lib import one\n" + USE, "shop/lib.py": ONE, "shop/__init__.py": "from . import lib\nlib.one = 3\n"},
+        {"app.py": "import helpers\nfrom pyproven.std.ints import sign as one\n" + USE.replace("one()", "one(4)"), "helpers.py": "from pyproven.std import ints\nints.sign = 3\n"},
+        # Python can take either file.
+        {"in/app.py": "from lib import one\n" + USE, "in/lib.py": ONE, "in/pyproject.toml": "", "lib.py": ONE},
+        {"in/app.py": "from lib import one\n" + USE, "in/lib.py": ONE, "in/setup.py": "", "lib.py": ONE},
+        {"app.py": "from shop.lib import one\n" + USE, "shop/__init__.py": "__path__.insert(0, 'x')\n", "shop/lib.py": ONE},
+    ],
+)
+def test_what_other_files_can_change(tmp_path: Path, files: dict[str, str]) -> None:
+    got = status(tmp_path, files, "in/app.py" if "in/app.py" in files else "app.py")
+    assert got[0] == "unsupported" and got[1]
+
+
+def test_a_file_in_the_place_of_a_function_in_its_own_package(tmp_path: Path) -> None:
+    write(tmp_path, {"shop/__init__.py": "from .impl import one\n" + USE, "shop/impl.py": ONE, "shop/one.py": "", "pack/__init__.py": ONE + USE.removeprefix(HEAD), "pack/one/x.py": ""})
+    write(tmp_path, {"size/__init__.py": HEAD + "def use(xs: list[int]) -> int:\n    ensures(lambda r: r >= 0)\n    return len(xs)\n", "size/len.py": ""})
+    assert [look(tmp_path, f"{x}/__init__.py")["use"][0] for x in ("shop", "pack", "size")] == ["unsupported"] * 3
+
+
+def test_a_file_that_changes_what_imports_it(tmp_path: Path) -> None:
+    write(tmp_path, {"app.py": "import helpers\n" + ONE + USE.removeprefix(HEAD), "helpers.py": "import app\napp.one = 3\n"})
+    assert look(tmp_path, "app.py")["use"][0] == "unsupported"
+
+
+def test_a_link_to_a_file(tmp_path: Path) -> None:
+    write(tmp_path, {"real/app.py": "from lib import one\n" + USE, "real/lib.py": ONE, "in/lib.py": ONE})
+    (tmp_path / "in/app.py").symlink_to(tmp_path / "real/app.py")
+    assert look(tmp_path, "in/app.py")["use"][0] == "unsupported" and look(tmp_path, "real/app.py")["use"][0] == "verified"
+
+
+def test_ordinary_packages(tmp_path: Path) -> None:
+    # The file is imported first, so the function stays in its place. A test that changes things does not run with the rest.
+    write(tmp_path, {"shop/__init__.py": "from .one import one\nfrom .data import x\n", "shop/one.py": ONE, "shop/data/x.txt": "", "shop/deep/pyproject.toml": "", "tests/test_it.py": "import shop.one\nshop.one.one = 3\n"})
+    assert status(tmp_path, {"app.py": "import json, os.path\n" + APP})[0] == "verified"
