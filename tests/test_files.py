@@ -72,9 +72,9 @@ def test_from_deeper_files(tmp_path: Path) -> None:
         # The file replaces the function when something imports it.
         ({"in/app.py": "from lib import one\n" + USE, "lib/__init__.py": ONE, "lib/one.py": ""}, "also the name of a file"),
         # Changing what is in the other file.
-        ({"in/app.py": "import lib\nfrom lib import one\nlib.helper = 3\n" + USE, "lib.py": ONE}, "can change"),
-        ({"in/app.py": "from lib import one\ndef f():\n    import shop.lib as z\n    z.helper = 3\n" + USE, "lib.py": ONE, "shop/lib.py": ""}, "can change"),
-        ({"in/app.py": "from lib import one\nfrom shop import lib\nsetattr(lib, 'helper', 3)\n" + USE, "lib.py": ONE, "shop/lib.py": ""}, "can change"),
+        ({"in/app.py": "import lib\nfrom lib import one\nlib.one = 3\n" + USE, "lib.py": ONE}, "can change"),
+        ({"in/app.py": "from lib import one\ndef f():\n    import lib as z\n    z.one = 3\n" + USE, "lib.py": ONE}, "can change"),
+        ({"in/app.py": "from shop.lib import one\nfrom shop import lib\nsetattr(lib, 'one', 3)\n" + USE, "shop/lib.py": ONE}, "can change"),
     ],
 )
 def test_what_is_not_certain_is_refused(tmp_path: Path, files: dict[str, str], why: str) -> None:
@@ -244,14 +244,27 @@ def test_ordinary_packages(tmp_path: Path) -> None:
         "from lib import Item as It\nIt.price = 3\n",
         "from lib import one\none.__code__ = 3\n",
         "import shop\nshop.__path__.insert(0, 'x')\n",
+        "from sys import modules\nmodules['lib'].one = 3\n",
+        "import sys as s\ns.modules['lib'].one = 3\n",
+        "__builtins__['len'] = 3\n",
+        "import lib\ngetattr(lib, 'x', lib)\nm = getattr(lib, 'one')\nm.__code__ = 3\n",
+        "import lib\na, b = lib, 3\na.one = 3\n",
+        "import lib\nfor m in (lib,):\n    m.one = 3\n",
+        "import lib\nlib.requires = 3\n",
+        "from api import impl\nimpl.one = 3\n",
+        "import api\napi.again.one = 3\n",
+        "import shop, api\napi.add(shop.__path__)\n",
+        "import lib\nlib.one.__kwdefaults__['k'] = 2\n",
+        "from lib import one\none.__kwdefaults__.update(k=2)\n",
+        "import lib\nd = lib.one.__kwdefaults__\nd['k'] = 2\n",
     ],
 )
 def test_files_that_change_others(tmp_path: Path, helper: str) -> None:
-    write(tmp_path, {"lib.py": ONE + ITEM, "shop/deep/__init__.py": "import lib\n", "helpers.py": helper})
+    write(tmp_path, {"lib.py": ONE + ITEM, "shop/deep/__init__.py": "import lib\n", "helpers.py": helper, "api.py": "import lib\nimpl = lib\nagain = impl\n"})
     own = ONE + USE.removeprefix(HEAD)
     assert status(tmp_path, {"app.py": "import importlib\nimportlib.import_module('helpers')\nfrom lib import one\n" + USE})[0] == "unsupported"
     # What it changes may be shared by all files, and then this matters for a file that imports nothing else.
-    assert status(tmp_path, {"app.py": "import helpers\n" + own})[0] == ("unsupported" if any(x in helper for x in ("builtins", "sys.", "__main__", "exec", "__code__", "__path__", "import_module", "shop.deep")) else "verified")
+    assert status(tmp_path, {"app.py": "import helpers\n" + own})[0] == ("unsupported" if any(x in helper for x in ("builtins", "sys.", "__main__", "exec", "__path__", "import_module", "shop.deep", "modules")) else "verified")
 
 
 @pytest.mark.parametrize(
@@ -264,6 +277,10 @@ def test_files_that_change_others(tmp_path: Path, helper: str) -> None:
         "import config\nconfig.DEBUG = True\nconfig.names['x'] = 1\nconfig.settings.debug = True\n",
         "import shop.config as c\nc.DEBUG = True\n",
         "from config import settings, S\nsettings.debug = True\nS.debug = True\nsetattr(settings, 'x', 1)\n",
+        "import sys\nfor k in ('x', 'y'):\n    setattr(sys.modules[__name__], k, 1)\n",
+        "import shop.config\nshop.config.DEBUG = True\nshop.config.READY = True\n",
+        "class T:\n    pass\nT.__test__ = False\nT.__repr__ = lambda self: ''\ndef f():\n    pass\nf.__annotations__ = {}\nf.__text_signature__ = None\n",
+        "class Retry:\n    pass\nRetry.DEFAULT = Retry()\nRetry.count = 1\nRetry.count += 1\n",
         "import shop, pkgutil\nfor x in pkgutil.iter_modules(shop.__path__):\n    pass\n",
     ],
 )
@@ -286,3 +303,44 @@ def test_packages_in_packages(tmp_path: Path) -> None:
     # A folder without Python files still runs the package it is in.
     write(tmp_path, {"lib.py": ONE, "bad/__init__.py": "import lib\nlib.one = 3\n", "bad/data/x.txt": ""})
     assert status(tmp_path, {"app.py": "import bad.data\nfrom lib import one\n" + USE})[0] == "unsupported"
+
+
+def test_the_order_of_files_makes_no_difference(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    helper = "import shop.lib\nshop.lib.one = 3\n" + NOOP
+    write(tmp_path, {"shop/__init__.py": "", "shop/lib.py": ONE, "shop/other.py": NOOP, "helpers.py": helper, "a.py": "import shop.lib\n"})
+    write(tmp_path, {"app.py": "from shop.other import noop\nfrom helpers import noop as n\nfrom shop.lib import one\n" + USE})
+    assert look(tmp_path, "app.py")["use"][0] == "unsupported"
+    for names in (["a.py", "app.py"], ["app.py", "a.py"], ["shop", "app.py"], ["."]):
+        assert main(["check", *[str(tmp_path / n) for n in names]]) == 1
+    # A variable of a package with the name of a file in it.
+    write(tmp_path, {"shop/__init__.py": "lib = None\n"})
+    assert look(tmp_path, "app.py")["use"][0] == "unsupported"
+
+
+def test_packages_that_say_where_their_files_are(tmp_path: Path) -> None:
+    for text, fine in {"from .hook import add\nadd(__path__)\n": False, "p = __path__\n": False, "__path__ += ['x']\n": False, "import pkgutil\nx = list(pkgutil.iter_modules(__path__))\ny = __path__[0]\n": True}.items():
+        write(tmp_path, {"shop/__init__.py": text, "shop/lib.py": ONE, "shop/hook.py": ""})
+        assert status(tmp_path, {"app.py": "from shop.lib import one\n" + USE})[0] == ("verified" if fine else "unsupported"), text
+
+
+def test_many_names_for_things_do_not_take_forever(tmp_path: Path) -> None:
+    many = "import lib\n" + "".join(f"def f{i}(a, b):\n    a = a.copy() if a else b\n    b = b.next if a else a\n    a.seen = b.get(a, b)\n    a['k'] = 1\n" for i in range(300))
+    chain = "import lib\nx0 = lib\n" + "".join(f"x{i + 1} = x{i}\n" for i in range(300))
+    write(tmp_path, {"lib.py": ONE, "helpers.py": many, "links.py": chain})
+    assert status(tmp_path, {"app.py": "import helpers, links\nfrom lib import one\n" + USE})[0] == "verified"
+    write(tmp_path, {"links.py": chain + "x300.one = 3\n"})
+    assert look(tmp_path, "app.py")["use"][0] == "unsupported"
+
+
+@pytest.mark.parametrize("helper", [
+    "import shop.api\nx = shop.api.sub.lib\nx.one = 3\n",
+    "import shop.api\nt = shop.api.shop.sub\nt.lib.one = 3\n",
+    "from shop.last import again\nagain.one = 3\n",
+    "import shop.api\nm = shop.api.sub.lib\nsetattr(m, 'one', 3)\n",
+])  # fmt: skip
+def test_a_file_reached_through_others(tmp_path: Path, helper: str) -> None:
+    write(tmp_path, {"shop/__init__.py": "", "shop/lib.py": ONE, "shop/api.py": "import shop\nfrom shop import sub\n", "shop/sub.py": "from shop import lib\n"})
+    write(tmp_path, {"shop/last.py": "import shop.api\nagain = shop.api.sub.lib\n", "helpers.py": helper, "app.py": "from helpers import noop\nfrom shop.lib import one\n" + USE})
+    assert look(tmp_path, "app.py")["use"][0] == "unsupported"
+    for names in (["shop", "app.py"], ["app.py", "shop"], ["helpers.py", "app.py"], ["."]):
+        assert main(["check", *[str(tmp_path / n) for n in names]]) == 1
