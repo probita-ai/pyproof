@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .outward import HARMLESS, Change, Reader, Thing
 from .types import BOOL, FLOAT, INT, KEYS, NONE, STR, Type, changeable
 
 if TYPE_CHECKING:
@@ -121,27 +122,17 @@ def bound_names(node: ast.AST) -> Iterator[str]:
         yield from bound_names(child)
 
 
-def root(n: ast.AST) -> str | None:
-    """The `a` of `a.b.c`."""
-    while isinstance(n, ast.Attribute):
-        n = n.value
-    return n.id if isinstance(n, ast.Name) else None
-
-
-def patches(tree: ast.Module, ours: set[str], outward: bool = False) -> ast.AST | None:
-    """Code that plainly changes functions or builtins behind their names. Not every way of doing so can be seen.
-
-    With `outward`, only what can change other files.
-    """
-    functions = ours if outward else {s.name for s in tree.body if isinstance(s, (ast.FunctionDef, ast.ClassDef))} | ours
+def patches(tree: ast.Module) -> ast.AST | None:
+    """Code that plainly changes functions or builtins behind their names. Not every way of doing so can be seen."""
+    functions = {s.name for s in tree.body if isinstance(s, (ast.FunctionDef, ast.ClassDef))}
     hidden = {"__code__", "__defaults__", "__kwdefaults__", "__globals__", "__builtins__"}
     for n in ast.walk(tree):
-        if isinstance(n, ast.Name) and n.id in (("__builtins__",) if outward else ("globals", "exec", "__builtins__")):
+        if isinstance(n, ast.Name) and n.id in ("globals", "exec", "__builtins__"):
             return n
-        if isinstance(n, ast.Attribute) and (n.attr in hidden or (not isinstance(n.ctx, ast.Load) and root(n) in functions)):
+        if isinstance(n, ast.Attribute) and (n.attr in hidden or (not isinstance(n.ctx, ast.Load) and isinstance(n.value, ast.Name) and n.value.id in functions and n.attr not in HARMLESS)):
             return n
         # Giving something a new `__eq__` or the like can change a class under another name.
-        if isinstance(n, ast.Attribute) and not isinstance(n.ctx, ast.Load) and n.attr.startswith("__") and n.attr.endswith("__") and n.attr != "__doc__":
+        if isinstance(n, ast.Attribute) and not isinstance(n.ctx, ast.Load) and n.attr.startswith("__") and n.attr.endswith("__") and n.attr not in HARMLESS:
             return n
         if isinstance(n, ast.Attribute) and n.attr == "modules" and isinstance(n.value, ast.Name) and n.value.id == "sys":
             return n
@@ -150,11 +141,11 @@ def patches(tree: ast.Module, ours: set[str], outward: bool = False) -> ast.AST 
         if isinstance(n, (ast.Import, ast.ImportFrom)) and ("builtins" in [a.name for a in n.names] or getattr(n, "module", None) == "builtins"):
             return n
         if isinstance(n, ast.Call) and isinstance(n.func, ast.Name):
-            if n.func.id in ("vars", "locals") and not n.args and not outward:
+            if n.func.id in ("vars", "locals") and not n.args:
                 return n
             if n.func.id in ("setattr", "delattr") and len(n.args) > 1 and isinstance(n.args[1], ast.Constant) and str(n.args[1].value).startswith("__"):
                 return n
-            if n.func.id in ("setattr", "delattr") and n.args and root(n.args[0]) in functions:
+            if n.func.id in ("setattr", "delattr") and n.args and isinstance(n.args[0], ast.Name) and n.args[0].id in functions:
                 return n
     return None
 
@@ -183,14 +174,14 @@ class Module:
         self.imports: dict[str, tuple[Module | str, str]] = {}
         # Why an imported name cannot be used.
         self.unknown: dict[str, str] = {}
-        # Names that may stand for a file of this project, or something in one.
-        self.ours: set[str] = set()
+        # Names that may stand for a file of this project or something in one, for finding what changes those.
+        self.things: dict[str, list[Thing]] = {}
         # Files of a package that take the place of what its `__init__.py` gives the same name, once they are imported.
         self.inside: set[str] = set()
         # The files that run when this one is imported.
         self.loads: set[Module] = set()
         # What this does to other files, and why another file makes everything imported here uncertain.
-        self.outward: ast.AST | None = None
+        self.outward: Change | None = None
         self.changed: str | None = None
         self.star = False
         self.patch: ast.AST | None = None
@@ -207,8 +198,9 @@ class Module:
                 self.contracts |= {a.name for a in s.names if a.name in CONTRACTS | {"old"} and a.asname in (None, a.name)}
 
     def prepare(self) -> None:
-        self.patch = patches(self.tree, self.ours)
-        self.outward = patches(self.tree, self.ours, outward=True)
+        changes = sorted(Reader(self).changes(), key=lambda c: not c.everywhere)
+        self.outward = changes[0] if changes else None
+        self.patch = patches(self.tree) or (self.outward.at if self.outward else None)
         for name in self.inside:
             self.bound[name] += 1
 
@@ -243,7 +235,7 @@ class Module:
     def steady(self, at: ast.AST) -> None:
         """Refuse if a file that runs with this one can change what is in it."""
         for m in self.project.changers(self):
-            if self in self.project.running(m):
+            if m.outward and (m.outward.everywhere or self in self.project.running(m)):
                 raise Unsupported(at, self.changed or "")
 
     def has_contract(self, node: ast.AST) -> bool:

@@ -222,3 +222,67 @@ def test_ordinary_packages(tmp_path: Path) -> None:
     # The file is imported first, so the function stays in its place. A test that changes things does not run with the rest.
     write(tmp_path, {"shop/__init__.py": "from .one import one\nfrom .data import x\n", "shop/one.py": ONE, "shop/data/x.txt": "", "shop/deep/pyproject.toml": "", "tests/test_it.py": "import shop.one\nshop.one.one = 3\n"})
     assert status(tmp_path, {"app.py": "import json, os.path\n" + APP})[0] == "verified"
+
+
+@pytest.mark.parametrize(
+    "helper",
+    [
+        "import lib\nm = lib\nm.one = 3\n",
+        "import lib\nlib.__dict__['one'] = 3\n",
+        "import lib\nlib.__dict__.update(one=3)\n",
+        "import lib\nvars(lib)['one'] = 3\n",
+        "import lib\nlib.len = 3\n",
+        "import lib\nname = 'one'\nsetattr(lib, name, 3)\n",
+        "import importlib\nimportlib.import_module('lib').one = 3\n",
+        "import shop.deep\nshop.deep.lib.one = 3\n",
+        "exec('import lib')\n",
+        "import builtins\nbuiltins.len = 3\n",
+        "import sys\nsys.modules['app'].one = 3\n",
+        "import sys\nsys.modules['lib'] = 3\n",
+        "import __main__\n__main__.one = 3\n",
+        "from lib import Item\nItem.__eq__ = 3\n",
+        "from lib import Item as It\nIt.price = 3\n",
+        "from lib import one\none.__code__ = 3\n",
+        "import shop\nshop.__path__.insert(0, 'x')\n",
+    ],
+)
+def test_files_that_change_others(tmp_path: Path, helper: str) -> None:
+    write(tmp_path, {"lib.py": ONE + ITEM, "shop/deep/__init__.py": "import lib\n", "helpers.py": helper})
+    own = ONE + USE.removeprefix(HEAD)
+    assert status(tmp_path, {"app.py": "import importlib\nimportlib.import_module('helpers')\nfrom lib import one\n" + USE})[0] == "unsupported"
+    # What it changes may be shared by all files, and then this matters for a file that imports nothing else.
+    assert status(tmp_path, {"app.py": "import helpers\n" + own})[0] == ("unsupported" if any(x in helper for x in ("builtins", "sys.", "__main__", "exec", "__code__", "__path__", "import_module", "shop.deep")) else "verified")
+
+
+@pytest.mark.parametrize(
+    "helper",
+    [
+        "import sys\nif 'pytest' in sys.modules:\n    x = sys.modules[__name__]\n",
+        "import builtins\nbuiltins.print('')\n",
+        "def wraps(f):\n    def w():\n        return f()\n    w.__name__ = f.__name__\n    w.__wrapped__ = f\n    return w\n",
+        "class D(dict):\n    def __init__(self):\n        self.__dict__ = self\n",
+        "import config\nconfig.DEBUG = True\nconfig.names['x'] = 1\nconfig.settings.debug = True\n",
+        "import shop.config as c\nc.DEBUG = True\n",
+        "from config import settings, S\nsettings.debug = True\nS.debug = True\nsetattr(settings, 'x', 1)\n",
+        "import shop, pkgutil\nfor x in pkgutil.iter_modules(shop.__path__):\n    pass\n",
+    ],
+)
+def test_ordinary_code_is_not_refused(tmp_path: Path, helper: str) -> None:
+    config = "class S:\n    debug = False\nsettings = S()\nDEBUG = False\nnames = {}\n"
+    write(tmp_path, {"lib.py": ONE, "config.py": config, "shop/config.py": config, "shop/__init__.py": "# not __path__\n", "helpers.py": helper})
+    assert status(tmp_path, {"app.py": "import helpers\nfrom lib import one\n" + USE})[0] == "verified"
+    assert status(tmp_path, {"app.py": helper + "from lib import one\n" + USE})[0] == ("unsupported" if "sys.modules" in helper or "builtins" in helper else "verified")
+
+
+def test_packages_in_packages(tmp_path: Path) -> None:
+    write(tmp_path, {"shop/__init__.py": "from .one.core import one\n", "shop/one/__init__.py": "", "shop/one/core.py": ONE})
+    assert status(tmp_path, {"app.py": APP})[0] == "verified"
+    # Left over from a folder that is gone.
+    write(tmp_path, {"old/__init__.py": ONE, "old/one/__pycache__/core.pyc": ""})
+    assert status(tmp_path, {"app.py": APP.replace("shop", "old")})[0] == "verified"
+    # This `one` is not the file in the package, as far as Python is concerned.
+    write(tmp_path, {"pack/__init__.py": "from one import one\n", "pack/one.py": ONE})
+    assert status(tmp_path, {"app.py": APP.replace("shop", "pack")})[0] == "unsupported"
+    # A folder without Python files still runs the package it is in.
+    write(tmp_path, {"lib.py": ONE, "bad/__init__.py": "import lib\nlib.one = 3\n", "bad/data/x.txt": ""})
+    assert status(tmp_path, {"app.py": "import bad.data\nfrom lib import one\n" + USE})[0] == "unsupported"
