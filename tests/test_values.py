@@ -208,7 +208,7 @@ def bad_ensures_size(s: set[int], x: int) -> None:
     modifies(s)
     ensures(lambda: len(s) == len(old(s)) + 1)
     s.add(x)
-def no_order(d: dict[str, int]) -> int:
+def bad_ensures_first(d: dict[str, int]) -> int:
     ensures(lambda r: r == 0)
     for k in d:
         return d[k]
@@ -541,4 +541,169 @@ def no_assert_that_changes(xs: list[int]) -> None:
     modifies(xs)
     ensures(lambda: len(xs) == 0)
     assert xs.pop() < 1 or True
+""") == []
+
+
+def test_going_through_dicts_and_passing_errors_on() -> None:
+    assert bad("""
+def ok_total(d: dict[str, int]) -> int:
+    requires(all(d[k] >= 0 for k in d))
+    ensures(lambda r: r >= 0)
+    t = 0
+    for k, v in d.items():
+        invariant(t >= 0)
+        t += v
+    return t
+def ok_find(d: dict[str, int], x: int) -> str | None:
+    ensures(lambda r: r is None or (r in d and d[r] == x))
+    for k in d:
+        if d[k] == x:
+            return k
+    return None
+def ok_all_seen(d: dict[str, int]) -> bool:
+    ensures(lambda r: r == all(d[k] > 0 for k in d))
+    keys = list(d)
+    for i in range(len(keys)):
+        invariant(all(d[keys[j]] > 0 for j in range(i)))
+        if d[keys[i]] <= 0:
+            return False
+    return True
+def ok_values(d: dict[int, int]) -> list[int]:
+    ensures(lambda r: len(r) == len(d))
+    return [v + 1 for v in d.values()]
+def ok_set(s: set[int]) -> list[int]:
+    ensures(lambda r: len(r) == len(s) and all(x in s for x in r) and all(x in r for x in s))
+    return list(s)
+def bad_ensures_order(d: dict[int, int]) -> int:
+    requires(1 in d and 2 in d and len(d) == 2)
+    ensures(lambda r: r == 1)
+    for k in d:
+        return k
+    return 1
+def no_change(d: dict[int, int]) -> None:
+    modifies(d)
+    ensures(lambda: len(d) == len(old(d)))
+    for k in d:
+        d.pop(k)
+def no_order_in_contract(d: dict[int, int]) -> int:
+    ensures(lambda r: r == list(d)[0])
+    return 0
+def ok_root(n: int) -> int:
+    raises(ValueError, n < 0)
+    ensures(lambda r: r == n)
+    if n < 0:
+        raise ValueError
+    return n
+def ok_passes(a: int, b: int) -> int:
+    raises(ValueError, a < 0 or b < 0)
+    ensures(lambda r: r == a + b)
+    return ok_root(a) + ok_root(b)
+def bad_raises_less(a: int, b: int) -> int:
+    raises(ValueError, a < 0)
+    ensures(lambda r: r == a + b)
+    return ok_root(a) + ok_root(b)
+def bad_raises_more(a: int) -> int:
+    raises(ValueError, a < 5)
+    ensures(lambda r: r == a)
+    return ok_root(a)
+def bad_raises_other(a: int) -> int:
+    raises(ValueError, a < 0)
+    raises(TypeError, a < -3)
+    ensures(lambda r: r == a)
+    return ok_root(a)
+def ok_in_loop(xs: list[int]) -> int:
+    raises(ValueError, any(x < 0 for x in xs))
+    ensures(lambda r: r >= 0)
+    t = 0
+    for i, x in enumerate(xs):
+        invariant(t >= 0 and all(xs[j] >= 0 for j in range(i)))
+        t += ok_root(x)
+    return t
+def ok_short(a: int, c: bool) -> bool:
+    raises(ValueError, c and a < 0)
+    ensures(lambda r: r == (c and a > 3))
+    return c and ok_root(a) > 3
+""") == []
+
+
+def test_errors_that_never_come() -> None:
+    assert bad("""
+def bad_decreases_forever(n: int) -> int:
+    decreases(n)
+    raises(ValueError, n < 0)
+    ensures(lambda r: r == 0)
+    if n == 0:
+        return 0
+    return bad_decreases_forever(n - 1)
+def ok_count_down(n: int) -> int:
+    decreases(n)
+    raises(ValueError, n < 0)
+    ensures(lambda r: r == 0)
+    if n < 0:
+        raise ValueError
+    return 0 if n == 0 else ok_count_down(n - 1)
+def ok_small(n: int) -> int:
+    raises(ValueError, n > 5)
+    ensures(lambda r: r == n)
+    if n > 5:
+        raise ValueError
+    return n
+def no_error_in_assert(n: int) -> int:
+    raises(ValueError, n > 5)
+    ensures(lambda r: r == n and r <= 5)
+    assert ok_small(n) == n
+    return n
+def ok_safe_in_assert(n: int) -> int:
+    requires(n < 5)
+    ensures(lambda r: r == n)
+    assert ok_small(n) == n
+    return n
+""") == []
+
+
+def test_old_in_an_invariant_is_the_current_value_when_the_program_runs() -> None:
+    assert bad("""
+def bad_index_of_old(xs: list[int]) -> int:
+    requires(len(xs) == 1)
+    modifies(xs)
+    ensures(lambda r: r == 0)
+    xs.pop()
+    for i in range(1):
+        invariant(old(xs)[0] == old(xs)[0])
+    return 0
+def bad_index_skipped(xs: list[int]) -> int:
+    requires(len(xs) == 1)
+    modifies(xs)
+    ensures(lambda r: r == 0)
+    xs.pop()
+    for i in range(1):
+        invariant(len(old(xs)) > len(xs) or xs[0] == 0)
+    return 0
+def bad_index_condition(xs: list[int]) -> int:
+    requires(len(xs) == 1)
+    modifies(xs)
+    ensures(lambda r: r == 0)
+    while xs.pop() > 0:
+        invariant(len(xs) == 1)
+        invariant(old(xs)[0] == old(xs)[0])
+        xs.append(0)
+    return 0
+def no_old_in_decreases(xs: list[int]) -> int:
+    requires(len(xs) == 1)
+    modifies(xs)
+    ensures(lambda r: r == 0)
+    xs.pop()
+    i = 1
+    while i > 0:
+        invariant(0 <= i <= 1)
+        decreases(i + old(xs)[0] - old(xs)[0])
+        i -= 1
+    return 0
+def ok_old_length(xs: list[int]) -> None:
+    modifies(xs)
+    ensures(lambda: len(xs) == len(old(xs)) and all(x == 0 for x in xs))
+    for i in range(len(xs)):
+        invariant(len(xs) == len(old(xs)) and all(xs[j] == 0 for j in range(i)))
+        invariant(all(xs[j] == old(xs)[j] for j in range(i, len(xs))))
+        xs[i] = 0
 """) == []

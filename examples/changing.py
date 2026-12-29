@@ -59,3 +59,28 @@ def move_to_front(xs: list[int], x: int) -> list[int]:
     if i is None:
         return list(xs)
     return [x] + xs[:i] + xs[i + 1 :]
+
+
+def price(text: str, prices: dict[str, int]) -> int:
+    raises(KeyError, text not in prices)
+    ensures(lambda r: r == prices[text])
+    if text not in prices:
+        raise KeyError(text)
+    return prices[text]
+
+
+def price_of_two(a: str, b: str, prices: dict[str, int]) -> int:
+    raises(KeyError, a not in prices or b not in prices)
+    ensures(lambda r: r == prices[a] + prices[b])
+    return price(a, prices) + price(b, prices)
+
+
+def cheapest(prices: dict[str, int]) -> str | None:
+    ensures(lambda r: r is None or (r in prices and all(prices[r] <= prices[n] for n in prices)))
+    names = list(prices)
+    best: str | None = None
+    for i in range(len(names)):
+        invariant(best is None and i == 0 or best is not None and best in prices and all(prices[best] <= prices[names[j]] for j in range(i)))
+        if best is None or prices[names[i]] < prices[best]:
+            best = names[i]
+    return best
