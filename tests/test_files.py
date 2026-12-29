@@ -1,0 +1,175 @@
+"""Functions and classes from other files."""
+
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from pyproven.cli import main
+from pyproven.verify import check
+
+HEAD = "from pyproven import decreases, ensures, modifies, raises, requires\n"
+ONE = HEAD + "def one() -> int:\n    ensures(lambda r: r == 1)\n    return 1\n"
+USE = HEAD + "def use() -> int:\n    ensures(lambda r: r == 1)\n    return one()\n"
+ITEM = "from dataclasses import dataclass\n@dataclass(frozen=True)\nclass Item:\n    price: int\n    count: int = 1\n"
+
+
+def write(top: Path, files: dict[str, str]) -> None:
+    for name, text in {"pyproject.toml": "", **files}.items():
+        (top / name).parent.mkdir(parents=True, exist_ok=True)
+        (top / name).write_text(text)
+
+
+def look(top: Path, name: str) -> dict[str, tuple[str, str]]:
+    return {r.name: (r.status, r.message or "") for r in check((top / name).read_bytes(), 3000, path=top / name)}
+
+
+def status(top: Path, files: dict[str, str], name: str = "app.py") -> tuple[str, str]:
+    write(top, files)
+    return look(top, name)["use"]
+
+
+@pytest.mark.parametrize(
+    "line, where",
+    [
+        ("from lib import one", "lib.py"),
+        ("from .lib import one", "lib.py"),
+        ("from lib import two as one", "lib.py"),
+        ("from shop.lib import one", "shop/lib.py"),
+        ("from shop.lib import one", "src/shop/lib.py"),
+        ("from shop import one", "shop/__init__.py"),
+    ],
+)
+def test_finding_files(tmp_path: Path, line: str, where: str) -> None:
+    text = ONE.replace("def one", "def two") if "two" in line else ONE
+    assert status(tmp_path, {"app.py": line + "\n" + USE, where: text}) == ("verified", "")
+
+
+def test_from_deeper_files(tmp_path: Path) -> None:
+    write(tmp_path, {"a/__init__.py": "from .b.c import one as uno\n", "a/b/__init__.py": "", "a/b/c.py": ONE, "a/d/__init__.py": ""})
+    write(tmp_path, {"a/d/e.py": "from ..b.c import one\n" + USE, "a/d/f.py": "from ... import x\nfrom a import uno as one\n" + USE, "a/d/g.py": "from a.b.c import one\n" + USE})
+    assert [look(tmp_path, f"a/d/{x}.py")["use"] for x in "efg"] == [("verified", "")] * 3
+
+
+@pytest.mark.parametrize(
+    "files, why",
+    [
+        # Which file it is depends on how the program is started.
+        ({"in/app.py": "from lib import one\n" + USE, "in/lib.py": ONE, "lib.py": ONE}, "could be"),
+        ({"in/app.py": "from lib import one\n" + USE, "lib.py": ONE, "lib/__init__.py": ONE}, "could be"),
+        ({"in/app.py": "from lib import one\n" + USE, "lib.py": ONE, "lib.cpython-313-darwin.so": ""}, "could be"),
+        ({"in/app.py": "from Lib import one\n" + USE, "lib.py": ONE}, "no file"),
+        ({"in/app.py": "from math import one\n" + USE, "in/math.py": ONE}, "belongs to Python"),
+        ({"in/app.py": "from lib import one\n" + USE}, "no file"),
+        ({"in/app.py": "from lib import one\n" + USE, "lib.py": "def one() -> int:\n    return 2\n"}, "not a function with a contract"),
+        ({"in/app.py": "from lib import one\n" + USE, "lib.py": "def one(:\n"}, "cannot be read"),
+        ({"in/app.py": "from lib import one\n" + USE, "lib.py": ONE + "one = 3\n"}, "more than once"),
+        ({"in/app.py": "from lib import one\n" + USE, "lib.py": "from os import *\n" + ONE}, "import *"),
+        ({"in/app.py": "from lib import one\n" + USE, "lib.py": ONE + "one.__code__ = 1\n"}, "can change"),
+        ({"in/app.py": "from lib import one\n" + USE, "lib.py": "from other import one\none = 2\n", "other.py": ONE}, "another meaning in lib.py"),
+        ({"in/app.py": "from lib import one\n" + USE, "lib.py": "from app2 import one\n", "app2.py": "from lib import one\n"}, "from each other"),
+        ({"in/app.py": "from lib import one\n" + USE, "lib.py": "from in.app import one\n".replace("in.", "in_.")}, "no file"),
+        # The file replaces the function when something imports it.
+        ({"in/app.py": "from lib import one\n" + USE, "lib/__init__.py": ONE, "lib/one.py": ""}, "also the name of a file"),
+        # Changing what is in the other file.
+        ({"in/app.py": "import lib\nfrom lib import one\nlib.helper = 3\n" + USE, "lib.py": ONE}, "can change"),
+        ({"in/app.py": "from lib import one\ndef f():\n    import shop.lib as z\n    z.helper = 3\n" + USE, "lib.py": ONE, "shop/lib.py": ""}, "can change"),
+        ({"in/app.py": "from lib import one\nfrom shop import lib\nsetattr(lib, 'helper', 3)\n" + USE, "lib.py": ONE, "shop/lib.py": ""}, "can change"),
+    ],
+)
+def test_what_is_not_certain_is_refused(tmp_path: Path, files: dict[str, str], why: str) -> None:
+    got = status(tmp_path, files, "in/app.py")
+    assert got[0] == "unsupported" and why in got[1], got
+
+
+def test_only_certain_imports(tmp_path: Path) -> None:
+    for line in ("try:\n    from lib import one\nexcept ImportError:\n    pass\n", "import lib\n"):
+        assert status(tmp_path, {"app.py": line + USE, "lib.py": ONE})[0] == "unsupported"
+    # Setting something in a module of Python is no reason to refuse.
+    assert status(tmp_path, {"app.py": "import sys\nsys.tracebacklimit = 0\nfrom lib import one\n" + USE, "lib.py": ONE})[0] == "verified"
+
+
+def test_other_functions_must_be_proved(tmp_path: Path) -> None:
+    wrong = ONE.replace("return 1", "return 2")
+    assert status(tmp_path, {"app.py": "from mid import one\n" + USE, "mid.py": "from low import one\n", "low.py": wrong}) == ("conditional", "it relies on one in low.py, which is not proved")
+    low = HEAD + "def low() -> int:\n    ensures(lambda r: r == 1)\n    return 2\n"
+    mid = "from low import low\n" + ONE.replace("return 1", "return low()")
+    assert status(tmp_path, {"app.py": "from mid import one\n" + USE, "mid.py": mid, "low.py": low})[0] == "conditional"
+
+
+def test_functions_that_call_each_other_may_not_end(tmp_path: Path) -> None:
+    f = "def {}(n: int) -> int:\n    decreases(n)\n    requires(n >= 0)\n    ensures(lambda r: r == 0)\n    return {}(n)\n"
+    write(tmp_path, {"a.py": "from b import g\n" + HEAD + f.format("f", "g"), "b.py": "from a import f\n" + HEAD + f.format("g", "f")})
+    for name in ("a.py", "b.py"):
+        [r] = check((tmp_path / name).read_bytes(), path=tmp_path / name)
+        assert (r.status, r.terminates) == ("verified", False)
+
+
+def test_a_result_that_is_not_new_across_files(tmp_path: Path) -> None:
+    # Each looks as if it returns a new list for as long as the other one is taken to.
+    a = "from b import g\n" + HEAD + "def f(xs: list[int], n: int) -> list[int]:\n    ensures(lambda r: r == xs)\n    return xs if n == 0 else g(xs, n)\n"
+    b = "from a import f\n" + HEAD + "def g(xs: list[int], n: int) -> list[int]:\n    ensures(lambda r: r == xs)\n    return f(xs, 0) if n > 0 else list(xs)\n"
+    use = HEAD + "def use(xs: list[int]) -> int:\n    modifies(xs)\n    requires(len(xs) == 1)\n    ensures(lambda r: r == 1)\n    ys = {}(xs, 1)\n    ys.append(1)\n    return len(xs)\n"
+    write(tmp_path, {"a.py": a, "b.py": b, "u.py": "from a import f\n" + use.format("f"), "v.py": "from b import g\n" + use.format("g")})
+    assert look(tmp_path, "u.py")["use"][0] == look(tmp_path, "v.py")["use"][0] == "unsupported"
+
+
+def test_classes(tmp_path: Path) -> None:
+    lib = HEAD + "from .models import Item\ndef cost(x: Item) -> int:\n    ensures(lambda r: r == x.price * x.count)\n    return x.price * x.count\n"
+    use = HEAD + "from shop.models import Item as Thing\nfrom shop.lib import cost\ndef use(n: int) -> int:\n    ensures(lambda r: r == n)\n    return cost(Thing(n))\n"
+    box = "from dataclasses import dataclass\nfrom .models import Item\n@dataclass(frozen=True)\nclass Box:\n    item: Item\n"
+    write(tmp_path, {"shop/__init__.py": "", "shop/models.py": ITEM, "shop/lib.py": lib, "shop/box.py": box})
+    assert status(tmp_path, {"app.py": use}) == ("verified", "")
+    assert status(tmp_path, {"app.py": HEAD + "from shop.box import Box\ndef use(b: Box) -> int:\n    ensures(lambda r: r == b.item.price)\n    return b.item.price\n"}) == ("verified", "")
+    # The same name and fields, but not the same class: `==` says False in Python.
+    same = HEAD + ITEM + "from shop.lib import cost\ndef use(n: int) -> int:\n    ensures(lambda r: r == n)\n    return cost(Item(n))\n"
+    assert status(tmp_path, {"app.py": same})[0] == "unsupported"
+
+
+def test_two_copies_of_a_class(tmp_path: Path) -> None:
+    make = HEAD + "from {} import Item\ndef {}(n: int) -> Item:\n    ensures(lambda r: r.price == n and r.count == 1)\n    return Item(n)\n"
+    use = HEAD + "from a import one\nfrom b import two\ndef use() -> bool:\n    ensures(lambda r: r)\n    return one(1) == two(1)\n"
+    write(tmp_path, {"src/shop/__init__.py": "", "src/shop/models.py": ITEM, "a.py": make.format("shop.models", "one"), "b.py": make.format("shop.models", "two"), "app.py": use})
+    assert look(tmp_path, "app.py")["use"][0] == "verified"
+    write(tmp_path, {"b.py": make.format("src.shop.models", "two")})
+    assert look(tmp_path, "app.py")["use"][0] == "unsupported"
+    # Through a relative import.
+    write(tmp_path, {"src/shop/b.py": make.format(".models", "two"), "app.py": use.replace("from b", "from src.shop.b")})
+    assert look(tmp_path, "app.py")["use"][0] == "unsupported"
+    # A program that is started as `app.py` and imported by another file has its classes twice.
+    write(tmp_path, {"c.py": make.format("app", "two"), "app.py": HEAD + ITEM + "from c import two\ndef use() -> bool:\n    ensures(lambda r: r)\n    return Item(1) == two(1)\n"})
+    assert look(tmp_path, "app.py")["use"][0] == "unsupported"
+
+
+def test_errors_and_changes(tmp_path: Path) -> None:
+    lib = HEAD + "def push(xs: list[int], n: int) -> None:\n    modifies(xs)\n    raises(ValueError, n < 0)\n    ensures(lambda: len(xs) > 0 and xs[-1] == n)\n    if n < 0:\n        raise ValueError\n    xs.append(n)\n"
+    use = HEAD + "from lib import push\ndef use(n: int) -> int:\n    raises(ValueError, n < 0)\n    ensures(lambda r: r == n)\n    xs = [1]\n    push(xs, n)\n    return xs[-1]\n"
+    assert status(tmp_path, {"app.py": use, "lib.py": lib}) == ("verified", "")
+    assert status(tmp_path, {"app.py": use.replace("    raises(ValueError, n < 0)\n", ""), "lib.py": lib})[0] == "not proved"
+
+
+def test_commands(tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args], cwd=tmp_path, check=True, capture_output=True)
+
+    monkeypatch.chdir(tmp_path)
+    use = "from shop.lib import cost\nfrom shop.models import Item\n" + HEAD + "def use(x: Item) -> int:\n    ensures(lambda r: r == x.price)\n    return cost(x)\n"
+    lib = "from .models import Item\n" + HEAD + "def cost(x: Item) -> int:\n    ensures(lambda r: r == x.price)\n    return x.price\n"
+    write(tmp_path, {"app.py": use, "shop/__init__.py": "", "shop/lib.py": lib, "shop/models.py": ITEM})
+    git("init", "-q")
+    git("add", ".")
+    git("commit", "-qm", "one")
+    assert main(["check", "."]) == main(["check", "app.py"]) == main(["audit", "."]) == main(["diff", ".", "--base", "HEAD"]) == 0
+    capsys.readouterr()
+    # The old contracts are read with the old classes.
+    write(tmp_path, {"shop/models.py": ITEM.replace("price", "cost"), "app.py": use.replace("price", "cost"), "shop/lib.py": lib.replace("price", "cost")})
+    assert main(["diff", "app.py", "--base", "HEAD"]) == 1
+    assert "a class it uses changed" in capsys.readouterr().out
+    write(tmp_path, {"shop/models.py": ITEM, "app.py": use, "shop/lib.py": lib.replace("return x.price", "return 0")})
+    assert main(["diff", "app.py", "--base", "HEAD"]) == main(["check", "app.py"]) == main(["audit", "app.py"]) == 1
+    assert "it relies on cost in lib.py, which is not proved" in capsys.readouterr().out
+    # A file that cannot be read stops itself and what uses it, and nothing else.
+    write(tmp_path, {"shop/lib.py": "def (", "ok.py": ONE})
+    assert main(["check", "."]) == 1
+    out = capsys.readouterr().out
+    assert "verified    one" in out and "unsupported use" in out and "error" in out and "lib.py cannot be read" in out

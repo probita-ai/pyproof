@@ -9,11 +9,13 @@ import ast
 from dataclasses import dataclass
 from contextlib import contextmanager
 from collections.abc import Iterator
+from pathlib import Path
 
 import z3
 
 from .expressions import Expressions, Span
 from .module import Failure, Function, Module, Report, Unsupported, argument, bound_names, contract_call, refuse
+from .project import Files, load
 from .types import INT, NONE, STR, Type, changeable, make, part, size
 from .values import NOTHING, NeedsTracking, Ref, State, V, Value
 
@@ -38,7 +40,7 @@ class Run(Expressions):
     def __init__(self, f: Function, report: Report, timeout: int, dry: bool = False) -> None:
         super().__init__(f, report, timeout, dry)
         self.paths = 0
-        self.calls: set[str] = set()
+        self.calls: set[Function] = set()
         self.loops_end = True
         self.exits: list[Exit] = []
         # What loops go through. It has no name of its own, but must be told apart like everything else.
@@ -571,9 +573,8 @@ class Run(Expressions):
                 raise Unsupported(e, f"{name} changes {n}, so the same one cannot also be given as another argument")
             if any(m != n and isinstance(w, V) and w.inner and came_from.get(m, v.id) == v.id for m, w in args.items()):
                 raise Unsupported(e, f"{name} changes {n}, and another argument may hold it too; pass a copy")
-        library = g.home is not self.f.home
-        if not library:
-            self.calls.add(name)
+        if not g.home.library:
+            self.calls.add(g)
         env, old = st.env, st.old
         st.env, st.old = args, None
         try:
@@ -630,44 +631,72 @@ def makes_new(g: Function) -> bool:
     """Whether what a function returns is always made by it, so that nobody else has it."""
     if not changeable(g.ret):
         return True
-    known = g.home.makes_new
-    if g.node.name not in known:
+    known = g.home.project.makes_new
+    if g not in known:
+        # Those it can depend on, in any file.
+        found, todo = {g}, [g]
+        while todo:
+            f = todo.pop()
+            more = {h for n in ast.walk(f.node) if isinstance(n, ast.Name) and (h := f.home.functions.get(n.id))} - found
+            found |= more
+            todo += more
         # Take it for granted at first, so that recursion works, and give up on those that turn out not to.
-        known |= {n: True for n, f in g.home.functions.items() if f.home is g.home and changeable(f.ret)}
+        unsure = [f for f in found if changeable(f.ret) and f not in f.home.project.makes_new]
+        for f in unsure:
+            f.home.project.makes_new[f] = True
         changed = True
         while changed:
             changed = False
-            for n, f in g.home.functions.items():
-                if f.home is g.home and known.get(n) and not Run(f, Report(n, 0), 0, dry=True).go().new:
-                    known[n] = False
+            for f in unsure:
+                new = f.home.project.makes_new
+                if new[f] and not Run(f, Report(f.node.name, 0), 0, dry=True).go().new:
+                    new[f] = False
                     changed = True
-    return known[g.node.name]
+    return known[g]
 
 
-def check(source: str | bytes, timeout: int = 10_000, only: set[str] | None = None) -> list[Report]:
-    """Check every function in the source that has a contract, or `only` some of them."""
+def check(source: str | bytes, timeout: int = 10_000, only: set[str] | None = None, path: Path | None = None, files: Files | None = None) -> list[Report]:
+    """Check every function in the source that has a contract, or `only` some of them. Imports from other files need the path."""
     try:
-        return prove(Module(source), timeout, only)
+        return prove(load(source, path, files), timeout, only)
     except RecursionError:
         raise ValueError("this file is too deeply nested") from None
 
 
 def prove(m: Module, timeout: int, only: set[str] | None = None) -> list[Report]:
-    runs = {name: Run(f, m.reports[name], timeout).go() for name, f in m.functions.items() if f.home is m and (only is None or name in only)}
+    runs = m.project.runs
+    own = [f for n, f in m.functions.items() if f.home is m and (only is None or n in only)]
+    # Functions in other files that these rely on are proved too, once for all files.
+    needed: set[Function] = set()
+    todo = list(own)
+    while todo:
+        f = todo.pop(0)
+        if f in needed:
+            continue
+        needed.add(f)
+        if f not in runs:
+            runs[f] = Run(f, report(f), timeout).go()
+        if only is None:
+            todo += sorted(runs[f].calls, key=lambda g: (str(g.home.path), g.node.lineno))
     if only is not None:
         return [r for n, r in m.reports.items() if n in only]
     # A proof that used another function's promise counts only if that promise is proved.
-    proved = {n for n in runs if m.reports[n].status == "verified"}
+    proved = {f for f in needed if report(f).status == "verified"}
     trusted = set(proved)
-    while weak := {n for n in trusted if not runs[n].calls <= trusted}:
+    while weak := {f for f in trusted if not runs[f].calls <= trusted}:
         trusted -= weak
     # Start with functions that end by themselves, then add those that only call such functions.
-    ending: set[str] = set()
-    while more := {n for n in trusted - ending if runs[n].loops_end and all(c in ending or (c == n and runs[n].f.decreases is not None) for c in runs[n].calls)}:
+    ending: set[Function] = set()
+    while more := {f for f in trusted - ending if runs[f].loops_end and all(c in ending or (c is f and f.decreases is not None) for c in runs[f].calls)}:
         ending |= more
-    for name in ending:
-        m.reports[name].terminates = True
-    for name in proved - trusted:
-        m.reports[name].status = "conditional"
-        m.reports[name].message = "it relies on " + ", ".join(sorted(runs[name].calls - trusted)) + ", which is not proved"
+    for f in ending:
+        report(f).terminates = True
+    for f in proved - trusted:
+        weak_ones = sorted(c.node.name + ("" if c.home is f.home or not c.home.path else f" in {c.home.path.name}") for c in runs[f].calls - trusted)
+        report(f).status = "conditional"
+        report(f).message = "it relies on " + ", ".join(weak_ones) + ", which is not proved"
     return sorted([*m.reports.values(), *m.misplaced], key=lambda r: r.line)
+
+
+def report(f: Function) -> Report:
+    return f.home.reports[f.node.name]

@@ -42,7 +42,7 @@ class Span:
 
 
 class Expressions(Values):
-    calls: set[str]
+    calls: set[Function]
 
     def builtin(self, at: ast.AST, name: str, st: State) -> None:
         self.m.builtin(at, name)
@@ -590,8 +590,8 @@ class Expressions(Values):
             return self.construct(self.m.records[name], self.m.defaults[name], e, st)
         g = self.m.functions.get(name)
         if not g:
-            bad = self.m.reports.get(name)
-            raise Unsupported(e, f"`{name}` cannot be used: {bad.message}" if bad else f"`{name}` has no contract that is known here")
+            bad = self.m.reports[name].message if name in self.m.reports else self.m.unknown.get(name)
+            raise Unsupported(e, f"`{name}` cannot be used: {bad}" if bad else f"`{name}` has no contract that is known here")
         self.code(e, f"call `{name}`")
         return self.apply(name, g, e, st)
 

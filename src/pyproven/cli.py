@@ -9,9 +9,11 @@ from dataclasses import asdict
 from importlib.metadata import version
 from pathlib import Path
 
-from .audit import audit
-from .diff import at_revision, compare
-from .verify import Failure, Report, check
+from .audit import audited
+from .diff import at_revision, changes
+from .module import Module
+from .project import Files, Project
+from .verify import Failure, Report, prove
 
 MARKS = {"verified": "✓", "conditional": "~", "not proved": "✗", "unsupported": "✗"}
 
@@ -82,6 +84,33 @@ def python_files(paths: list[Path]) -> list[Path]:
     return list(dict.fromkeys(files))
 
 
+PROBLEMS = (OSError, SyntaxError, ValueError, RecursionError)
+
+
+def problem(e: Exception) -> str:
+    return "this file is too deeply nested" if isinstance(e, RecursionError) else str(e)
+
+
+def read(paths: list[Path], files: Files | None = None) -> tuple[list[tuple[Path, Module]], list[tuple[Path, str]]]:
+    """These files, read together so that each can use what is in the others, and those that cannot be read."""
+    project = Project(files)
+    found, errors = [], []
+    for path in paths:
+        try:
+            found.append((path, project.add(path)))
+        except PROBLEMS as e:
+            errors.append((path, problem(e)))
+    try:
+        project.link()
+    except RecursionError:
+        # It is not known which one. One at a time, only that one and those that need it fail.
+        if len(paths) == 1:
+            return [], [(paths[0], "this file is too deeply nested")]
+        parts = [read([p], files) for p in paths]
+        return [x for f, _ in parts for x in f], [x for _, e in parts for x in e]
+    return found, errors
+
+
 def run_diff(args: argparse.Namespace) -> int:
     errors, rows = [], []
     try:
@@ -89,11 +118,23 @@ def run_diff(args: argparse.Namespace) -> int:
     except ValueError as e:
         say(f"error {shown(str(e))}")
         return 1
-    for file, source in sorted(before.items()):
+    files = Files()
+    old: dict[Path, Module] = {}
+    for revision in dict.fromkeys(before.values()):
+        found, bad = read(sorted(f for f, r in before.items() if r is revision), revision)
+        old |= found
+        errors += bad
+    found, bad = read(sorted(f for f in before if f.exists()), files)
+    errors += [x for x in bad if x[0] in old]
+    new = dict(found)
+    for file, m in sorted(old.items()):
+        if file.exists() and file not in new:
+            continue
         try:
-            rows += [(file, c) for c in compare(source, file.read_bytes() if file.exists() else None, args.timeout)]
-        except (OSError, SyntaxError, ValueError) as e:
-            errors.append((file, str(e)))
+            now = new[file] if file in new else Project().add(None, b"")
+            rows += [(file, c) for c in changes(m, now, files.read(file) if file in new else b"", args.timeout)]
+        except PROBLEMS as e:
+            errors.append((file, problem(e)))
     ok = not errors and all(c.status == "ok" for _, c in rows)
     if args.json:
         print(json.dumps({"schema": 1, "ok": ok, "functions": [{"file": str(p), "status": c.status, **asdict(c)} for p, c in rows], "errors": [f"{p}: {e}" for p, e in errors]}, indent=2).replace("##[", "#\\u0023["))
@@ -115,13 +156,16 @@ def run_diff(args: argparse.Namespace) -> int:
 
 
 def run_audit(args: argparse.Namespace) -> int:
-    ok, results = True, []
-    for path in python_files(args.paths):
+    results = []
+    modules, errors = read(python_files(args.paths))
+    for path, m in modules:
         try:
-            results += [(path, a) for a in audit(path.read_bytes(), args.timeout)]
-        except (OSError, SyntaxError, ValueError) as e:
-            ok = False
-            say(f"error {shown(path)}: {shown(str(e))}")
+            results += [(path, a) for a in audited(m, args.timeout)]
+        except PROBLEMS as e:
+            errors.append((path, problem(e)))
+    for path, e in errors:
+        say(f"error {shown(path)}: {shown(e)}")
+    ok = not errors
     ok &= bool(results) and not any(s.example for _, a in results for s in a.survivors)
     if args.json:
         print(json.dumps({"schema": 1, "ok": ok, "functions": [{"file": str(p), **asdict(a)} for p, a in results]}, indent=2).replace("##[", "#\\u0023["))
@@ -159,12 +203,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.command != "check":
         return run_diff(args) if args.command == "diff" else run_audit(args)
 
-    errors, found = [], []
-    for path in python_files(args.paths):
+    found = []
+    modules, bad = read(python_files(args.paths))
+    for path, m in modules:
         try:
-            found += [(path, r) for r in check(path.read_bytes(), args.timeout)]
-        except (OSError, SyntaxError, ValueError) as e:
-            errors.append(f"{path}: {e}")
+            found += [(path, r) for r in prove(m, args.timeout)]
+        except PROBLEMS as e:
+            bad.append((path, problem(e)))
+    errors = [f"{path}: {e}" for path, e in bad]
     if not found and not errors:
         errors.append("no functions with contracts found")
     ok = not errors and all(r.status == "verified" for _, r in found)

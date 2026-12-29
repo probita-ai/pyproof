@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 import z3
 
 from .module import Function, Module, Report, contract_call
+from .project import load
 from .types import PLAIN, Type, changeable, show
 from .values import Ref
 from .verify import Run, prove
@@ -134,13 +135,12 @@ def differs(a: Run, b: Run, timeout: int) -> tuple[str, dict[str, str]]:
 def audit(source: str | bytes, timeout: int = 10_000) -> list[Audit]:
     """The functions of a file whose contracts are all proved."""
     try:
-        return audited(source, timeout)
+        return audited(load(source), timeout)
     except RecursionError:
         raise ValueError("this file is too deeply nested") from None
 
 
-def audited(source: str | bytes, timeout: int) -> list[Audit]:
-    m = Module(source)
+def audited(m: Module, timeout: int) -> list[Audit]:
     if bad := [r.name for r in prove(m, timeout) if r.status != "verified"]:
         raise ValueError(f"audit needs a file where everything is proved; {', '.join(bad)} is not")
     out = []
@@ -152,7 +152,7 @@ def audited(source: str | bytes, timeout: int) -> list[Audit]:
         first = run(f)
         for line, text, change, do, undo in body_changes(f):
             do()
-            m.makes_new.clear()
+            m.project.makes_new.clear()
             try:
                 report = Report(name, 0)
                 Run(f, report, min(timeout, 2000)).go()
@@ -163,7 +163,7 @@ def audited(source: str | bytes, timeout: int) -> list[Audit]:
                 answer, example = differs(first, run(f), timeout)
             finally:
                 undo()
-                m.makes_new.clear()
+                m.project.makes_new.clear()
             if answer == "no":
                 r.harmless += 1
             else:

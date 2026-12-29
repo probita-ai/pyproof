@@ -81,7 +81,7 @@ In a GitHub workflow, this does both `check` and, on pull requests, `diff`:
 
 ```yaml
 - uses: actions/checkout@v7
-- uses: probita-ai/pyproven@v0.3.0
+- uses: probita-ai/pyproven@v0.4.0
   with:
     paths: src
 ```
@@ -109,11 +109,24 @@ from pyproven.std.lists import index_of, swap
 - `len`, `abs`, `min`, `max`, `str`, `list(d)` for the keys of a dict or set, and copies with `list(xs)`, `dict(d)`, `set(s)` or `.copy()`
 - On lists: `append`, `extend`, `pop()`, `clear`, `xs[i] = x`, `+=`. On dicts: `d[k] = v`, `del d[k]`, `get`, `pop`, `clear`. On sets: `add`, `remove`, `discard`, `clear`
 - On texts: `startswith`, `endswith`, `find`, `removeprefix`, `removesuffix`
-- Calls to functions with contracts in the same file and in `pyproven.std`
+- Calls to functions with contracts in the same file, in other files of the project, and in `pyproven.std`
 
 Anything else is refused with the line it is on. It is never guessed.
 
-Not supported yet: `try`, classes that change, functions as arguments, generic functions, `async`, calls to other files, comparing texts with `<`, and changing a list inside a list. A whole number and a float can't be mixed, except for numbers written in the code, as in `x / 2`.
+Not supported yet: `try`, classes that change, functions as arguments, generic functions, `async`, calls through a module as in `prices.total(x)`, comparing texts with `<`, and changing a list inside a list. A whole number and a float can't be mixed, except for numbers written in the code, as in `x / 2`.
+
+## Other files
+
+```python
+from shop.models import Item
+from shop.prices import total
+```
+
+Functions with contracts and frozen dataclasses can be imported by name, also with `as`, with a relative import such as `from .prices import total`, and through an `__init__.py`. A function from another file is proved in that file. If it isn't proved, what uses it is `conditional`.
+
+- Imports are looked up from the folder of the file, from each folder above it up to the one with `pyproject.toml`, `setup.py` or `.git`, and from `src` there
+- If more than one file fits, or none, using the name is refused. So is anything from a file that Python would load twice, as `shop.models` and as `src.shop.models`
+- Imports must be at the top level of the file, not inside `if` or `try`
 
 ## Limits
 
@@ -123,7 +136,8 @@ Not supported yet: `try`, classes that change, functions as arguments, generic f
 - Turning whole numbers of more than 4300 digits into text raises an error in Python, which is not covered
 - The order of a dict or set is taken as unknown, also where Python keeps it
 - Running out of memory or stack is not covered
-- Code that replaces a function or a builtin while the program runs is not always seen. The plain ways of doing so in the same file are refused
+- Code that replaces a function or a builtin while the program runs is not always seen. The plain ways of doing so are refused, in the file itself and in files that it imports from. Another file that does so is not noticed
+- An installed package with the same name as a file of the project is not seen. Python may use that one instead
 - A list must not be changed by another thread during a call
 
 ## Work on it
@@ -137,4 +151,4 @@ uv venv && uv pip install -e . pytest
 
 `python scripts/site.py` writes the documentation to `site/`. It is made from this file and from the library, and published on each push to `main`.
 
-To release, change the version in `pyproject.toml`, `action.yml` and the workflow example above on a branch, merge it, then push a tag such as `v0.3.0` from `main`. A workflow runs the tests and publishes that version to PyPI.
+To release, change the version in `pyproject.toml`, `action.yml` and the workflow example above on a branch, merge it, then push a tag such as `v0.4.0` from `main`. A workflow runs the tests and publishes that version to PyPI.
