@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .outward import HARMLESS, Change, Reader, Thing
+from .outward import HARMLESS, Change, Thing, changes, moves_files
 from .types import BOOL, FLOAT, INT, KEYS, NONE, STR, Type, changeable
 
 if TYPE_CHECKING:
@@ -176,13 +176,17 @@ class Module:
         self.unknown: dict[str, str] = {}
         # Names that may stand for a file of this project or something in one, for finding what changes those.
         self.things: dict[str, list[Thing]] = {}
+        # What each name can be in the end, with those that the file gives itself.
+        self.means: dict[str, set[Thing]] = {}
+        # The functions and classes in this file. Classes without a decorator cannot be used by checked functions.
+        self.defined = {s.name: "class" if isinstance(s, ast.ClassDef) and s.decorator_list else "other" if isinstance(s, ast.ClassDef) else "function" for s in self.tree.body if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
+        self.moves = moves_files(self.tree) if path and path.name == "__init__.py" else False
         # Files of a package that take the place of what its `__init__.py` gives the same name, once they are imported.
         self.inside: set[str] = set()
         # The files that run when this one is imported.
         self.loads: set[Module] = set()
-        # What this does to other files, and why another file makes everything imported here uncertain.
-        self.outward: Change | None = None
-        self.changed: str | None = None
+        # What this changes in files, its own included.
+        self.changes: list[Change] = []
         self.star = False
         self.patch: ast.AST | None = None
         for s in ast.walk(self.tree):
@@ -198,9 +202,8 @@ class Module:
                 self.contracts |= {a.name for a in s.names if a.name in CONTRACTS | {"old"} and a.asname in (None, a.name)}
 
     def prepare(self) -> None:
-        changes = sorted(Reader(self).changes(), key=lambda c: not c.everywhere)
-        self.outward = changes[0] if changes else None
-        self.patch = patches(self.tree) or (self.outward.at if self.outward else None)
+        self.changes = list(changes(self))
+        self.patch = patches(self.tree) or next((c.at for c in self.changes if c.target in (None, self)), None)
         for name in self.inside:
             self.bound[name] += 1
 
@@ -221,8 +224,8 @@ class Module:
                         raise Unsupported(s, "`from ... import *` could replace any name used here; import names one by one")
                     if self.patch:
                         raise Unsupported(self.patch, f"this can change what a function or builtin does: {ast.unparse(self.patch)}")
-                    if self.changed and self.path:
-                        self.steady(s)
+                    if other := self.project.changed(self, {self}):
+                        raise Unsupported(s, other)
                     self.functions[s.name] = self.read(s)
                 except Unsupported as e:
                     refuse(report, e)
@@ -231,12 +234,6 @@ class Module:
                 for f in inside or [s]:
                     self.misplaced.append(Report(getattr(f, "name", "<module>"), f.lineno))
                     refuse(self.misplaced[-1], Unsupported(f, "only plain functions at the top level of a file can have contracts" if inside else "contracts belong inside a function"))
-
-    def steady(self, at: ast.AST) -> None:
-        """Refuse if a file that runs with this one can change what is in it."""
-        for m in self.project.changers(self):
-            if m.outward and (m.outward.everywhere or self in self.project.running(m)):
-                raise Unsupported(at, self.changed or "")
 
     def has_contract(self, node: ast.AST) -> bool:
         # A file that uses pyproven at all may have taken one of the names from somewhere else, which is then refused.

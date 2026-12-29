@@ -137,7 +137,7 @@ Functions with contracts and frozen dataclasses can be imported by name, also wi
 - Turning whole numbers of more than 4300 digits into text raises an error in Python, which is not covered
 - The order of a dict or set is taken as unknown, also where Python keeps it
 - Running out of memory or stack is not covered
-- Code that replaces a function or a builtin while the program runs is not always seen. The plain ways of doing so are refused, in the file itself and in the files of the project that run when it is imported. Any other file that does so is not noticed. Setting a plain variable of another file, as in `config.DEBUG = True`, is fine
+- Code that replaces a function or a builtin while the program runs is not always seen. The plain ways of doing so are refused, in the file itself and in the files of the project that run when it is imported. Any other file that does so is not noticed. Setting a plain variable of another file, as in `config.DEBUG = True`, is fine. Changes through a function parameter or a mocking library are not seen
 - An installed package, or a file in a folder that the program adds to `sys.path`, is not seen. If it has the same name as a file of the project, Python may use that one instead
 - A list must not be changed by another thread during a call
 

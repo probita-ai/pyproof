@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .module import Function, Module
-from .outward import ANY, Thing, moves_files, part
+from .outward import ANY, ANY_NAMES, SYS, Thing, settle
 
 if TYPE_CHECKING:
     from .verify import Run
@@ -64,6 +64,8 @@ class Project:
         self.modules: dict[Path, Module | Exception] = {}
         self.everything: list[Module] = []
         self.todo: list[Module] = []
+        # Those that change something in a file.
+        self.altering: list[Module] = []
         # Filled in by the verifier.
         self.makes_new: dict[Function, bool] = {}
         self.runs: dict[Function, Run] = {}
@@ -71,6 +73,9 @@ class Project:
         self.edges: list[tuple[Module, Module, Path | None]] = []
         self.twice: set[Module] = set()
         self.closed: dict[Module, set[Module]] = {}
+        # Asked for once for each import in each file.
+        self.found: dict[tuple[Path, tuple[str, ...]], list[Path]] = {}
+        self.above: dict[Path, list[Path]] = {}
 
     def add(self, path: Path | None, source: str | bytes | None = None, library: bool = False) -> Module:
         """Read a file and those it imports from. Raises what Python or `Module` has to say about the file itself."""
@@ -112,6 +117,8 @@ class Project:
             parts = a.name.split(".")
             if parts[0] in ("builtins", "__main__"):
                 m.things.setdefault(a.asname or parts[0], []).append(ANY)
+            elif a.name == "sys":
+                m.things.setdefault(a.asname or "sys", []).append(SYS)
             elif m.path and self.is_ours(m.path, parts):
                 self.run(m, self.started(m.path, 0, [parts]))
                 # `import a.b` gives a name to `a`.
@@ -121,6 +128,10 @@ class Project:
         first = s.module.split(".") if s.module else []
         if not s.level and first[0] in ("pyproven", "__future__") and len(first) == 1:
             return
+        if not s.level and first == ["sys"]:
+            for a in s.names:
+                if a.name == "modules":
+                    m.things.setdefault(a.asname or a.name, []).append(ANY_NAMES)
         found = self.locate(m, s)
         ours = m.path and (s.level or self.is_ours(m.path, first))
         if m.path and ours:
@@ -205,11 +216,30 @@ class Project:
             self.closed[m] = seen
         return self.closed[m]
 
-    def changers(self, m: Module) -> list[Module]:
-        return sorted((x for x in self.running(m) if x is not m and x.outward), key=lambda x: str(x.path))
+    def changed(self, m: Module, used: set[Module]) -> str | None:
+        """Why something from the `used` files may be another thing by the time that a function in `m` uses it."""
+        for x in self.altering:
+            if x is not m and x in self.running(m):
+                for c in x.changes:
+                    if c.target is None or c.target.library or c.target in used:
+                        return f"{x.path.name if x.path else ''}, which runs when this file is imported, can change what is in other files: {ast.unparse(c.at)}"
+        for c in m.changes:
+            if c.target and (c.target.library or c.target in used):
+                return f"this file can change what is in {c.target.path.name if c.target.path else 'pyproven'}: {ast.unparse(c.at)}"
+        return None
+
+    def child(self, m: Module, name: str) -> Module | None:
+        """The file with this name in a package, if it was read."""
+        found = [x for p in self.at(m.path.parent, [name]) if isinstance(x := self.modules.get(p), Module)] if m.path else []
+        return found[0] if len(found) == 1 else None
 
     def folders(self, path: Path) -> list[Path]:
         """Where the imports of a file may start from: its own folder, those above it in the project, and `src`."""
+        if path not in self.above:
+            self.above[path] = self.look_above(path)
+        return self.above[path]
+
+    def look_above(self, path: Path) -> list[Path]:
         above = [path.parent, *path.parent.parents]
         marked = [d for d in above if self.files.names(d) & TOP]
         # A project can be inside another one, and Python may start in either.
@@ -231,6 +261,12 @@ class Project:
         return folder
 
     def at(self, base: Path, parts: list[str]) -> list[Path]:
+        key = base, tuple(parts)
+        if key not in self.found:
+            self.found[key] = self.look_at(base, parts)
+        return self.found[key]
+
+    def look_at(self, base: Path, parts: list[str]) -> list[Path]:
         folder = base
         for p in parts[:-1]:
             if p not in self.files.names(folder):
@@ -278,7 +314,7 @@ class Project:
             package = self.read(p)
             if not isinstance(package, Module):
                 return f"{os.path.relpath(p, m.path.parent)} cannot be read: {package}"
-            if moves_files(package.tree):
+            if package.moves:
                 return f"{os.path.relpath(p, m.path.parent)} can change where the files of its package are"
         return path, base
 
@@ -287,13 +323,11 @@ class Project:
     def link(self) -> None:
         """Work out what the names in all files mean, now that the files are there."""
         self.twice = self.under_two_names()
-        self.settle()
+        settle(self.everything)
         for m in self.everything:
             m.prepare()
         self.closed.clear()
-        for m in self.everything:
-            if others := self.changers(m):
-                m.changed = f"{others[0].path.name if others[0].path else ''}, which runs when this file is imported, can change what is in other files: {ast.unparse(others[0].outward.at if others[0].outward else ast.Pass())}"
+        self.altering = sorted((m for m in self.everything if m.changes), key=lambda m: str(m.path))
         # A class can have fields of a class from another file, in any order.
         more = True
         while more:
@@ -328,27 +362,9 @@ class Project:
                 else:
                     m.unknown[name] = f"`{its}` in {where} is not a function with a contract, or a frozen dataclass"
 
-    def settle(self) -> None:
-        """Work out what names from other files are, now that all of those are there."""
-        def what(t: Thing, seen: frozenset[tuple[int, str]]) -> Thing:
-            if t.kind != "from":
-                return t
-            if t.file is None:
-                return Thing("file", t.inside)
-            key = (id(t.file), t.name)
-            if key in seen:
-                return Thing("file", None)
-            if inner := t.file.things.get(t.name):
-                return what(inner[0], seen | {key})
-            found = part(Thing("file", t.file), t.name)
-            return Thing("file", t.inside) if found.kind == "file" else found
-
-        settled = [(m, {n: [what(t, frozenset()) for t in ts] for n, ts in m.things.items()}) for m in self.everything]
-        for m, things in settled:
-            m.things = things
-
     def origin(self, m: Module, name: str) -> tuple[Module, str] | str:
         """The file that defines an imported name, and what it is called there."""
+        start, passed = m, set[Module]()
         seen = set()
         while name in m.imports:
             if (m, name) in seen:
@@ -361,8 +377,6 @@ class Project:
             target, its = m.imports[name]
             if isinstance(target, str):
                 return target
-            if m.changed:
-                return m.changed
             where = target.path.name if target.path else "pyproven"
             if target in self.twice:
                 return f"{where} is imported under two names in these files, which gives Python two copies of it"
@@ -371,6 +385,10 @@ class Project:
             if target.patch:
                 return f"{where} can change what a function or builtin does: {ast.unparse(target.patch)}"
             m, name = target, its
+            passed.add(m)
+        # Something that it uses in turn may have been changed too.
+        if passed and (why := self.changed(start, passed | self.running(m))):
+            return why
         return m, name
 
     def reaches(self, start: Module, end: Module) -> bool:
