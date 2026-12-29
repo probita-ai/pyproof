@@ -100,14 +100,9 @@ def aliases(tree: ast.Module) -> list[tuple[str, ast.expr]]:
 
 def settle(modules: Iterable[Module]) -> None:
     """Fills in `means`. One file can depend on another and the other way round, so this goes on until nothing is added."""
-    needed_by: dict[Module, set[Module]] = {}
     todo = dict.fromkeys(modules)
     for m in todo:
-        m.means = {}
-        for ts in m.things.values():
-            for t in ts:
-                if t.file:
-                    needed_by.setdefault(t.file, set()).add(m)
+        m.means, m.readers = {}, set()
     given = {m: aliases(m.tree) for m in todo}
     while todo:
         m = next(iter(todo))
@@ -117,7 +112,7 @@ def settle(modules: Iterable[Module]) -> None:
             for t in ts:
                 found = {t}
                 if t.kind == "from":
-                    found = part(Thing("file", t.file), t.name)
+                    found = part(Thing("file", t.file), t.name, m)
                     if Thing("file", None) in found and t.inside:
                         found = found - {Thing("file", None)} | {Thing("file", t.inside)}
                 m.means.setdefault(name, set()).update(found)
@@ -130,11 +125,7 @@ def settle(modules: Iterable[Module]) -> None:
                     m.means[name] = known | new
                     more = True
         if {n: s for n, s in m.means.items() if s} != {n: s for n, s in first.items() if s}:
-            # What it can reach through a file that it got from this one may have changed as well.
-            reached = {t.file for s in m.means.values() for t in s if t.file} - {m}
-            for f in reached:
-                needed_by.setdefault(f, set()).add(m)
-            todo |= dict.fromkeys(needed_by.get(m, ()))
+            todo |= dict.fromkeys(sorted(m.readers, key=lambda r: str(r.path)))
 
 
 def things(m: Module, x: ast.expr) -> set[Thing]:
@@ -161,8 +152,10 @@ def things(m: Module, x: ast.expr) -> set[Thing]:
                     out.add(Thing("names", t.file, t.any))
                 elif attr == "__path__" and t.kind == "file":
                     out.add(PATH)
+                elif t.kind == "function" and attr in CODE:
+                    out.add(Thing("code", t.file))
                 elif t.kind == "file":
-                    out |= part(t, attr)
+                    out |= part(t, attr, m)
             return out
         case ast.Subscript(value=y, slice=key):
             # `sys.modules[name]` is a file.
@@ -181,11 +174,12 @@ def things(m: Module, x: ast.expr) -> set[Thing]:
     return set()
 
 
-def part(t: Thing, name: str) -> set[Thing]:
-    """`file.name`."""
+def part(t: Thing, name: str, reader: Module) -> set[Thing]:
+    """`file.name`, as another file sees it, which has to look again when more is known about this one."""
     m = t.file
     if t.any or m is None:
         return {Thing("file", None, t.any)}
+    m.readers.add(reader)
     out = set(m.means.get(name, ()))
     if name in m.inside:
         out.add(Thing("file", m.project.child(m, name)))
@@ -223,8 +217,11 @@ def changes(m: Module) -> Iterator[Change]:
     def puts(x: ast.expr, key: ast.expr | None, at: ast.AST) -> Iterator[Change]:
         """Something changes what is in `x`, which matters if those are the names of a file."""
         name = key.value if isinstance(key, ast.Constant) and isinstance(key.value, str) else None
-        for t in things(m, x):
-            if t.kind == "path" or (t.kind == "names" and (t.file is None or name is None or not plain(t.file, name))):
+        found = things(m, x)
+        if not found and isinstance(x, ast.Attribute) and x.attr in CODE:
+            yield Change(at, None)
+        for t in found:
+            if t.kind in ("path", "code") or (t.kind == "names" and (t.file is None or name is None or not plain(t.file, name))):
                 yield Change(at, t.file)
 
     for n in ast.walk(m.tree):

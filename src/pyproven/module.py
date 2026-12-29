@@ -124,7 +124,8 @@ def bound_names(node: ast.AST) -> Iterator[str]:
 
 def patches(tree: ast.Module) -> ast.AST | None:
     """Code that plainly changes functions or builtins behind their names. Not every way of doing so can be seen."""
-    functions = {s.name for s in tree.body if isinstance(s, (ast.FunctionDef, ast.ClassDef))}
+    # Classes without a decorator cannot be used by checked functions.
+    functions = {s.name for s in tree.body if isinstance(s, ast.FunctionDef) or (isinstance(s, ast.ClassDef) and s.decorator_list)}
     hidden = {"__code__", "__defaults__", "__kwdefaults__", "__globals__", "__builtins__"}
     for n in ast.walk(tree):
         if isinstance(n, ast.Name) and n.id in ("globals", "exec", "__builtins__"):
@@ -178,6 +179,8 @@ class Module:
         self.things: dict[str, list[Thing]] = {}
         # What each name can be in the end, with those that the file gives itself.
         self.means: dict[str, set[Thing]] = {}
+        # The files that looked at those.
+        self.readers: set[Module] = set()
         # The functions and classes in this file. Classes without a decorator cannot be used by checked functions.
         self.defined = {s.name: "class" if isinstance(s, ast.ClassDef) and s.decorator_list else "other" if isinstance(s, ast.ClassDef) else "function" for s in self.tree.body if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
         self.moves = moves_files(self.tree) if path and path.name == "__init__.py" else False

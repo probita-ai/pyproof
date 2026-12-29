@@ -254,6 +254,9 @@ def test_ordinary_packages(tmp_path: Path) -> None:
         "from api import impl\nimpl.one = 3\n",
         "import api\napi.again.one = 3\n",
         "import shop, api\napi.add(shop.__path__)\n",
+        "import lib\nlib.one.__kwdefaults__['k'] = 2\n",
+        "from lib import one\none.__kwdefaults__.update(k=2)\n",
+        "import lib\nd = lib.one.__kwdefaults__\nd['k'] = 2\n",
     ],
 )
 def test_files_that_change_others(tmp_path: Path, helper: str) -> None:
@@ -277,6 +280,7 @@ def test_files_that_change_others(tmp_path: Path, helper: str) -> None:
         "import sys\nfor k in ('x', 'y'):\n    setattr(sys.modules[__name__], k, 1)\n",
         "import shop.config\nshop.config.DEBUG = True\nshop.config.READY = True\n",
         "class T:\n    pass\nT.__test__ = False\nT.__repr__ = lambda self: ''\ndef f():\n    pass\nf.__annotations__ = {}\nf.__text_signature__ = None\n",
+        "class Retry:\n    pass\nRetry.DEFAULT = Retry()\nRetry.count = 1\nRetry.count += 1\n",
         "import shop, pkgutil\nfor x in pkgutil.iter_modules(shop.__path__):\n    pass\n",
     ],
 )
@@ -326,3 +330,17 @@ def test_many_names_for_things_do_not_take_forever(tmp_path: Path) -> None:
     assert status(tmp_path, {"app.py": "import helpers, links\nfrom lib import one\n" + USE})[0] == "verified"
     write(tmp_path, {"links.py": chain + "x300.one = 3\n"})
     assert look(tmp_path, "app.py")["use"][0] == "unsupported"
+
+
+@pytest.mark.parametrize("helper", [
+    "import shop.api\nx = shop.api.sub.lib\nx.one = 3\n",
+    "import shop.api\nt = shop.api.shop.sub\nt.lib.one = 3\n",
+    "from shop.last import again\nagain.one = 3\n",
+    "import shop.api\nm = shop.api.sub.lib\nsetattr(m, 'one', 3)\n",
+])  # fmt: skip
+def test_a_file_reached_through_others(tmp_path: Path, helper: str) -> None:
+    write(tmp_path, {"shop/__init__.py": "", "shop/lib.py": ONE, "shop/api.py": "import shop\nfrom shop import sub\n", "shop/sub.py": "from shop import lib\n"})
+    write(tmp_path, {"shop/last.py": "import shop.api\nagain = shop.api.sub.lib\n", "helpers.py": helper, "app.py": "from helpers import noop\nfrom shop.lib import one\n" + USE})
+    assert look(tmp_path, "app.py")["use"][0] == "unsupported"
+    for names in (["shop", "app.py"], ["app.py", "shop"], ["helpers.py", "app.py"], ["."]):
+        assert main(["check", *[str(tmp_path / n) for n in names]]) == 1
