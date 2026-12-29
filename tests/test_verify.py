@@ -477,7 +477,7 @@ def test_many_calls_do_not_take_forever() -> None:
 
 def test_examples_and_command_line(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
     assert main(["check", str(Path(__file__).parent.parent / "examples")]) == 0
-    assert "14 verified" in capsys.readouterr().out
+    assert "15 verified" in capsys.readouterr().out
     bad = tmp_path / "bad.py"
     bad.write_text(HEAD + "def f(n: int) -> int:\n    ensures(lambda r: r > n)\n    return n\n")
     assert main(["check", str(bad)]) == 1

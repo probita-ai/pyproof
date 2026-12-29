@@ -281,7 +281,7 @@ def no_unsaid(n: int) -> int:
     if n < 0:
         raise ValueError
     return n
-def no_try(n: int) -> int:
+def ok_try(n: int) -> int:
     ensures(lambda r: r == n)
     try:
         return n

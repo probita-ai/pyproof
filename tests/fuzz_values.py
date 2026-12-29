@@ -60,16 +60,31 @@ def small(n: int) -> int:
     return n
 
 
+def half(xs: list[int], n: int) -> int:
+    modifies(xs)
+    raises(KeyError, n == 1)
+    raises(ValueError, n > 1)
+    ensures(lambda r: r == n and len(xs) == len(old(xs)) + 2 and xs[-1] == n)
+    xs.append(3)
+    if n == 1:
+        raise KeyError
+    if n > 1:
+        raise ValueError(n)
+    xs.append(n)
+    return n
+
+
 """
 PARAMS = {"n": "int", "s": "str", "x": "float", "c": "bool", "xs": "list[int]", "ys": "list[int]", "ws": "list[str]", "d": "dict[str, int]", "z": "set[int]", "o": "int | None", "p": "P", "t": "tuple[int, str]"}
 CHANGED = ("xs", "ws", "d", "z")
 
 
-class Skip(Exception):
+# Not an Exception, so that no function handles it.
+class Skip(BaseException):
     pass
 
 
-class Broken(Exception):
+class Broken(BaseException):
     pass
 
 
@@ -129,6 +144,24 @@ class Writer:
                 return r.choice([lambda: f"P({go('int')}, {go('str')})", lambda: f"P(n={go('int')})"])()
         return f"({go('int')}, {go('str')})"
 
+    def attempt(self, pad: str, depth: int, loop: bool) -> list[str]:
+        r = self.r
+        inner = pad + "    "
+        out = [f"{pad}try:", *self.block(inner, depth - 1, loop)]
+        if r.random() < 0.5:
+            out.append(inner + r.choice([f"{r.choice(['n', 'v0'])} = half(xs, {self.make('int', 1)})", f"n = d[{self.make('str', 0)}]", f"n = {self.make('int', 0)} // {self.make('int', 1)}", f"n = xs[{self.make('int', 1)}]", f"if {self.make('bool', 1)}:\n{inner}    raise {r.choice(['ValueError', 'KeyError(n)', 'IndexError'])}"]))
+        if r.random() < 0.3:
+            out += self.block(inner, 0, loop)
+        for _ in range(r.choice([1, 1, 2])):
+            kind = r.choice(["KeyError", "IndexError", "ValueError", "LookupError", "(ValueError, KeyError)", "ZeroDivisionError", "Exception", "Exception"])
+            name = r.random() < 0.4
+            out += [f"{pad}except {kind}{' as e' if name else ''}:", *self.block(inner, depth - 1, loop)]
+            if r.random() < 0.15:
+                out.append(inner + r.choice(["raise", f"raise ValueError({'e' if name else 'n'})"]))
+        if r.random() < 0.3:
+            out += [f"{pad}else:", *self.block(inner, depth - 1, loop)]
+        return out
+
     def block(self, pad: str, depth: int, loop: bool = False) -> list[str]:
         out: list[str] = []
         r = self.r
@@ -137,7 +170,7 @@ class Writer:
             # Writing to a parameter that was not listed is refused, so mostly do not.
             own = [n for n in self.of("list[int]") if n != "ys"]
             xs = r.choice(own) if r.random() < 0.95 else xs
-            k = r.randrange(17)
+            k = r.randrange(21)
             if k < 5:
                 t = r.choice([*PARAMS.values(), "list[int]", "list[int]"])
                 self.n += 1
@@ -166,6 +199,8 @@ class Writer:
                     out += [f"{pad}else:", *self.block(pad + "    ", depth - 1, loop)]
             elif k == 13 and loop:
                 out.append(f"{pad}if {self.make('bool', 1)}:\n{pad}    {r.choice(['break', 'continue'])}")
+            elif k >= 17 and depth:
+                out += self.attempt(pad, depth, loop)
             elif k >= 14 and depth == 2:
                 self.n += 1
                 i, v = f"i{self.n}", f"w{self.n}"

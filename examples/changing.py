@@ -84,3 +84,11 @@ def cheapest(prices: dict[str, int]) -> str | None:
         if best is None or prices[names[i]] < prices[best]:
             best = names[i]
     return best
+
+
+def price_or(text: str, prices: dict[str, int], otherwise: int) -> int:
+    ensures(lambda r: r == (prices[text] if text in prices else otherwise))
+    try:
+        return prices[text]
+    except KeyError:
+        return otherwise

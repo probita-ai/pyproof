@@ -59,7 +59,7 @@ The contracts do nothing when your program runs, but Python still works out what
 - Every index is in the list or text, and every key is in the dict. Negative indexes count from the end, as in Python
 - Nothing that may be `None` is used as if it were not
 - A list, dict or set changes only if the contract says so, also when it has two names
-- Errors are raised exactly when `raises` says so. A caller either never causes one, or says that it raises it too
+- Errors are raised exactly when `raises` says so. A caller either never causes one, handles it, or says that it raises it too
 - Nothing is divided by zero. `//` and `%` round down, as in Python
 - `requires` can be met by some input, and `ensures` says something
 
@@ -81,7 +81,7 @@ In a GitHub workflow, this does both `check` and, on pull requests, `diff`:
 
 ```yaml
 - uses: actions/checkout@v7
-- uses: probita-ai/pyproven@v0.4.1
+- uses: probita-ai/pyproven@v0.5.0
   with:
     paths: src
 ```
@@ -105,6 +105,7 @@ from pyproven.std.lists import index_of, swap
 
 - `int`, `bool`, `str`, `float`, `list`, `dict`, `set`, `tuple[int, str]`, `int | None`, and classes with `@dataclass(frozen=True)`, all with type annotations
 - `if`, `while`, `for` over a `range`, a list, a text, a dict, a set, `d.items()`, `d.values()` or `enumerate(...)`, `break`, `continue`, `return`, `assert`, `raise`
+- `try` with `except KeyError:`, `except (KeyError, IndexError) as e:`, `except Exception:` and `else`
 - Arithmetic, comparisons, `and`, `or`, `not`, `in`, `a if c else b`, slices, f-strings, `[f(x) for x in xs]` without `if`
 - `len`, `abs`, `min`, `max`, `str`, `list(d)` for the keys of a dict or set, and copies with `list(xs)`, `dict(d)`, `set(s)` or `.copy()`
 - On lists: `append`, `extend`, `pop()`, `clear`, `xs[i] = x`, `+=`. On dicts: `d[k] = v`, `del d[k]`, `get`, `pop`, `clear`. On sets: `add`, `remove`, `discard`, `clear`
@@ -113,7 +114,27 @@ from pyproven.std.lists import index_of, swap
 
 Anything else is refused with the line it is on. It is never guessed.
 
-Not supported yet: `try`, classes that change, functions as arguments, generic functions, `async`, calls through a module as in `prices.total(x)`, comparing texts with `<`, and changing a list inside a list. A whole number and a float can't be mixed, except for numbers written in the code, as in `x / 2`.
+Not supported yet: `finally`, classes that change, functions as arguments, generic functions, `async`, calls through a module as in `prices.total(x)`, comparing texts with `<`, and changing a list inside a list. A whole number and a float can't be mixed, except for numbers written in the code, as in `x / 2`.
+
+## Errors that are handled
+
+```python
+from pyproven import ensures
+
+def price_or(name: str, prices: dict[str, int], otherwise: int) -> int:
+    ensures(lambda r: r == (prices[name] if name in prices else otherwise))
+    try:
+        return prices[name]
+    except KeyError:
+        return otherwise
+```
+
+A handler takes the errors of `raise`, of functions with `raises`, and of `d[k]`, `xs[i]`, `pop`, `remove`, `del`, `/`, `//` and `%`. Each handler is proved for how things are when the error comes.
+
+- If a function that changes a list ends in an error, nothing is known about what is in that list
+- What `[...]`, `all(...)` and `any(...)` work out must not fail, also inside `try`. Neither must an `assert`
+- A wrong type or `None`, an `assert` that fails and a broken `requires` are never left to a handler. It is still proved that they don't happen
+- `e` can only be used in the message of another error, as `{e}` in an f-string, `str(e)`, `repr(e)` or on its own, as in `raise ValueError(f"no price: {e}") from e`
 
 ## Other files
 
@@ -136,7 +157,7 @@ Functions with contracts and frozen dataclasses can be imported by name, also wi
 - Characters above U+2FFFF are not covered
 - Turning whole numbers of more than 4300 digits into text raises an error in Python, which is not covered
 - The order of a dict or set is taken as unknown, also where Python keeps it
-- Running out of memory or stack is not covered
+- Running out of memory or stack is not covered, also where `except Exception` or `except RuntimeError` would handle it
 - Code that replaces a function or a builtin while the program runs is not always seen. The plain ways of doing so are refused, in the file itself and in the files of the project that run when it is imported. Any other file that does so is not noticed. Setting a plain variable of another file, as in `config.DEBUG = True`, is fine. Changes through a function parameter or a mocking library are not seen
 - An installed package, or a file in a folder that the program adds to `sys.path`, is not seen. If it has the same name as a file of the project, Python may use that one instead
 - A list must not be changed by another thread during a call
@@ -152,4 +173,4 @@ uv venv && uv pip install -e . pytest
 
 `python scripts/site.py` writes the documentation to `site/`. It is made from this file and from the library, and published on each push to `main`.
 
-To release, change the version in `pyproject.toml`, `action.yml` and the workflow example above on a branch, merge it, then push a tag such as `v0.4.1` from `main`. A workflow runs the tests and publishes that version to PyPI.
+To release, change the version in `pyproject.toml`, `action.yml` and the workflow example above on a branch, merge it, then push a tag such as `v0.5.0` from `main`. A workflow runs the tests and publishes that version to PyPI.
