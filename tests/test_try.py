@@ -107,7 +107,7 @@ def ok_other_error(n: int) -> int:
     try:
         return ok_root(n)
     except ValueError as e:
-        raise KeyError(f"no {n}: {e}", str(e), e) from e
+        raise KeyError(f"no {n}: {e} {e!r}", "x" + str(e), e) from e
 def ok_again(n: int) -> int:
     raises(ValueError, n < 0)
     ensures(lambda r: r == n)
@@ -378,6 +378,91 @@ def no_name_in_loop(n: int) -> int:
             except ValueError as e:
                 pass
         raise ValueError
+def no_error_as_text(n: int) -> int:
+    raises(KeyError, n < 0)
+    ensures(lambda r: r == n)
+    try:
+        return ok_root(n)
+    except ValueError as e:
+        raise KeyError("x" + e)
+def no_error_item(n: int) -> int:
+    raises(KeyError, n < 0)
+    ensures(lambda r: r == n)
+    try:
+        return ok_root(n)
+    except ValueError as e:
+        raise KeyError(e[0])
+def no_error_key(n: int, d: dict[str, int]) -> int:
+    requires("?" in d)
+    raises(KeyError, n < 0)
+    ensures(lambda r: r == n)
+    try:
+        return ok_root(n)
+    except ValueError as e:
+        raise KeyError(d[e])
+def bad_key_text(n: int, d: dict[str, int]) -> int:
+    requires("?" in d)
+    raises(KeyError, n < 0)
+    ensures(lambda r: r == n)
+    try:
+        return ok_root(n)
+    except ValueError as e:
+        raise KeyError(d[str(e)])
+def no_name_of_inner(n: int) -> int:
+    raises(KeyError, n < 0)
+    ensures(lambda r: r == n)
+    try:
+        try:
+            return ok_root(n)
+        except ValueError as e:
+            raise IndexError
+    except IndexError:
+        raise KeyError(f"{e}")
+def no_name_of_inner_from(n: int) -> int:
+    raises(KeyError, n < 0)
+    ensures(lambda r: r == n)
+    try:
+        try:
+            return ok_root(n)
+        except ValueError as e:
+            raise IndexError
+    except IndexError:
+        raise KeyError from e
+def no_variable_of_inner(n: int) -> int:
+    ensures(lambda r: r == n or r == 5)
+    try:
+        try:
+            return ok_root(n)
+        except ValueError as e:
+            e = 5
+            raise IndexError
+    except IndexError:
+        return e
+def no_outer_name_taken(n: int) -> int:
+    raises(KeyError, n < 0)
+    ensures(lambda r: r == n)
+    try:
+        return ok_root(n)
+    except ValueError as e:
+        try:
+            try:
+                ok_root(-1)
+            except ValueError as e:
+                raise IndexError
+        except IndexError:
+            pass
+        raise KeyError(e)
+def ok_outer_name(n: int) -> int:
+    raises(KeyError, n < 0)
+    ensures(lambda r: r == n)
+    try:
+        return ok_root(n)
+    except ValueError as e:
+        try:
+            ok_root(-1)
+        except ValueError as g:
+            pass
+        raise KeyError(e)
 def no_raise_alone(n: int) -> int:
     ensures(lambda r: r == n)
     raise
@@ -410,6 +495,29 @@ def bad_key_contract(d: dict[int, int]) -> int:
     except KeyError:
         pass
     return 0
+""") == []
+
+
+def test_errors_that_cannot_come() -> None:
+    blocks = "".join("    try:\n        t += d['a'] + d['b'] + d['c'] + d['d'] + d['e']\n    except KeyError:\n        pass\n" for _ in range(4))
+    assert bad(f"""
+def ok_new(d: dict[str, int]) -> list[int]:
+    ensures(lambda r: len(r) == 1)
+    t = 0
+{blocks}    return [t]
+def ok_never(xs: list[int]) -> list[int]:
+    ensures(lambda r: len(r) == 1)
+    d = {{1: 2}}
+    try:
+        return [d[1]]
+    except KeyError:
+        return xs
+def ok_use(d: dict[str, int], xs: list[int]) -> int:
+    ensures(lambda r: r == 4)
+    a, b = ok_new(d), ok_never(xs)
+    a.append(1)
+    b.append(1)
+    return len(a) + len(b)
 """) == []
 
 

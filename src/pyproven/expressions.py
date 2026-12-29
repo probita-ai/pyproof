@@ -121,6 +121,8 @@ class Expressions(Values):
             case ast.Name(id=name):
                 if name in st.env:
                     return st.env[name]
+                if name in st.errors:
+                    raise Unsupported(e, f"`{name}` is an error, which can only be used in the message of another one, as in f\"...{{{name}}}\" or str({name})")
                 raise Unsupported(e, f"`{name}` may have no value here" if name in self.local else f"`{name}` is not a parameter or variable of this function")
             case ast.UnaryOp(op=ast.Not()):
                 return V(BOOL, z3.Not(self.truth(e.operand, st)))

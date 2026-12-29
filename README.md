@@ -134,7 +134,7 @@ A handler takes the errors of `raise`, of functions with `raises`, and of `d[k]`
 - If a function that changes a list ends in an error, nothing is known about what is in that list
 - What `[...]`, `all(...)` and `any(...)` work out must not fail, also inside `try`. Neither must an `assert`
 - A wrong type or `None`, an `assert` that fails and a broken `requires` are never left to a handler. It is still proved that they don't happen
-- `e` can only be used in the message of another error, as in `raise ValueError(f"no price: {e}") from e`
+- `e` can only be used in the message of another error, as `{e}` in an f-string, `str(e)`, `repr(e)` or on its own, as in `raise ValueError(f"no price: {e}") from e`
 
 ## Other files
 

@@ -10,7 +10,7 @@ import builtins
 from copy import deepcopy
 from dataclasses import dataclass
 from contextlib import contextmanager
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import z3
@@ -37,22 +37,30 @@ class Exit:
 
 
 class InMessage(ast.NodeTransformer):
-    """Takes the error itself out of the message of another one. Writing out a built-in error cannot fail."""
+    """Puts a text that is not known where the message of one error writes out another one, which cannot fail."""
 
-    def __init__(self, name: str) -> None:
-        self.name = name
+    # Not a name that code can have.
+    TEXT = "the text of an error"
+
+    def __init__(self, names: set[str], usable: Callable[[ast.AST, str], None]) -> None:
+        self.names, self.usable = names, usable
 
     def is_error(self, n: ast.AST) -> bool:
-        return isinstance(n, ast.Name) and n.id == self.name
+        return isinstance(n, ast.Name) and n.id in self.names
 
-    def visit_Name(self, n: ast.Name) -> ast.AST:
-        return ast.copy_location(ast.Constant("?"), n) if self.is_error(n) else n
+    def text(self, n: ast.expr) -> ast.expr:
+        return ast.copy_location(ast.Name(self.TEXT, ast.Load()), n)
+
+    def visit_FormattedValue(self, n: ast.FormattedValue) -> ast.AST:
+        if self.is_error(n.value) and n.format_spec is None:
+            return ast.copy_location(ast.FormattedValue(self.text(n.value), -1, None), n)
+        return self.generic_visit(n)
 
     def visit_Call(self, n: ast.Call) -> ast.AST:
         if isinstance(n.func, ast.Name) and n.func.id in ("str", "repr") and len(n.args) == 1 and not n.keywords and self.is_error(n.args[0]):
-            return ast.copy_location(ast.Constant("?"), n)
-        # Anything else may do something with it.
-        return n
+            self.usable(n, n.func.id)
+            return self.text(n)
+        return self.generic_visit(n)
 
 
 class Run(Expressions):
@@ -66,7 +74,7 @@ class Run(Expressions):
         self.exits: list[Exit] = []
         # The `try` statements around the code being run, and the errors being handled.
         self.frames: list[Frame] = []
-        self.handling: list[str] = []
+        self.handling: list[tuple[str, str | None]] = []
         self.catches = 0
         # What loops go through. It has no name of its own, but must be told apart like everything else.
         self.pinned: set[int] = set()
@@ -329,7 +337,7 @@ class Run(Expressions):
                     raise Unsupported(h, "name the built-in errors to handle, as in `except KeyError:`")
                 self.m.error(h, n.id, self.f)
             handlers.append([n.id for n in names if isinstance(n, ast.Name)])
-        frame = Frame(handlers)
+        frame = Frame(handlers, len(self.handling))
         self.frames.append(frame)
         try:
             ends = self.block(s.body, st)
@@ -341,7 +349,7 @@ class Run(Expressions):
             out += self.block(s.orelse, x) if kind == "next" else [(kind, x)]
         for i, error, x in frame.found:
             name = s.handlers[i].name
-            self.handling.append(error)
+            self.handling.append((error, name))
             if name:
                 x.env.pop(name, None)
                 x.errors |= {name}
@@ -365,8 +373,13 @@ class Run(Expressions):
             for i, names in enumerate(frame.handlers):
                 if any(issubclass(getattr(builtins, error), getattr(builtins, n)) for n in names):
                     self.catches += 1
+                    # An error also ends the handlers it comes from, and with them the names they gave to theirs.
+                    for _, name in self.handling[frame.depth :]:
+                        if name:
+                            st.env.pop(name, None)
+                            st.errors -= {name}
                     # Leave out what cannot happen, which is most of it.
-                    if self.dry or self.solver(st, 1000).check() != z3.unsat:
+                    if self.solver(st, 1000).check() != z3.unsat:
                         frame.found.append((i, error, st))
                     if len(frame.found) > MAX_PATHS:
                         raise Unsupported(at, "too many errors to handle here; split it into smaller functions")
@@ -381,7 +394,7 @@ class Run(Expressions):
         if x is None:
             if not self.handling:
                 raise Unsupported(s, "there is no error to raise again here")
-            error = self.handling[-1]
+            error = self.handling[-1][0]
         else:
             name = x.func if isinstance(x, ast.Call) else x
             if not isinstance(name, ast.Name):
@@ -396,9 +409,11 @@ class Run(Expressions):
                 if x.keywords:
                     raise Unsupported(s, f"this is not supported: {ast.unparse(s)}")
                 for a in x.args:
-                    for n in named:
-                        a = InMessage(n).visit(deepcopy(a))
-                    self.ev(a, st)
+                    if isinstance(a, ast.Name) and a.id in named:
+                        continue
+                    st.env[InMessage.TEXT] = V(STR, self.fresh("text", STR, st))
+                    self.ev(InMessage(named, lambda n, f: self.builtin(n, f, st)).visit(deepcopy(a)), st)
+                    del st.env[InMessage.TEXT]
         if self.caught(error, st, s):
             return
         whens = [when for n, when in self.throws if n == error]

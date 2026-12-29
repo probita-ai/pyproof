@@ -62,6 +62,8 @@ class Frame:
 
     # The errors that each handler takes.
     handlers: list[list[str]]
+    # How many errors were being handled when it began.
+    depth: int
     # The handler, the error, and how things were when it was raised.
     found: list[tuple[int, str, State]] = field(default_factory=list)
 
