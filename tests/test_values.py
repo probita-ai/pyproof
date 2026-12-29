@@ -659,3 +659,51 @@ def ok_safe_in_assert(n: int) -> int:
     assert ok_small(n) == n
     return n
 """) == []
+
+
+def test_old_in_an_invariant_is_the_current_value_when_the_program_runs() -> None:
+    assert bad("""
+def bad_index_of_old(xs: list[int]) -> int:
+    requires(len(xs) == 1)
+    modifies(xs)
+    ensures(lambda r: r == 0)
+    xs.pop()
+    for i in range(1):
+        invariant(old(xs)[0] == old(xs)[0])
+    return 0
+def bad_index_skipped(xs: list[int]) -> int:
+    requires(len(xs) == 1)
+    modifies(xs)
+    ensures(lambda r: r == 0)
+    xs.pop()
+    for i in range(1):
+        invariant(len(old(xs)) > len(xs) or xs[0] == 0)
+    return 0
+def bad_index_condition(xs: list[int]) -> int:
+    requires(len(xs) == 1)
+    modifies(xs)
+    ensures(lambda r: r == 0)
+    while xs.pop() > 0:
+        invariant(len(xs) == 1)
+        invariant(old(xs)[0] == old(xs)[0])
+        xs.append(0)
+    return 0
+def no_old_in_decreases(xs: list[int]) -> int:
+    requires(len(xs) == 1)
+    modifies(xs)
+    ensures(lambda r: r == 0)
+    xs.pop()
+    i = 1
+    while i > 0:
+        invariant(0 <= i <= 1)
+        decreases(i + old(xs)[0] - old(xs)[0])
+        i -= 1
+    return 0
+def ok_old_length(xs: list[int]) -> None:
+    modifies(xs)
+    ensures(lambda: len(xs) == len(old(xs)) and all(x == 0 for x in xs))
+    for i in range(len(xs)):
+        invariant(len(xs) == len(old(xs)) and all(xs[j] == 0 for j in range(i)))
+        invariant(all(xs[j] == old(xs)[j] for j in range(i, len(xs))))
+        xs[i] = 0
+""") == []

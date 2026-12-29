@@ -141,12 +141,23 @@ class Run(Expressions):
         finally:
             self.pure -= 1
 
+    def as_python(self, x: ast.expr, st: State) -> None:
+        """Python works an invariant out each time round. Whether it holds then does not matter, but it must not fail."""
+        self.running = True
+        try:
+            self.contract(x, st.fork())
+        finally:
+            self.running = False
+
     def measure(self, x: ast.expr, st: State) -> z3.ArithRef:
+        # Python works this out as well, so old(...), which is not the old value then, has no place in it.
+        old, st.old = st.old, None
         self.pure += 1
         try:
             return self.plain(x, INT, st)
         finally:
             self.pure -= 1
+            st.old = old
 
     @contextmanager
     def silently(self) -> Iterator[None]:
@@ -422,12 +433,14 @@ class Run(Expressions):
             x.env = {n: v for n, v in x.env.items() if n not in own}
             if span and span.counter and at is not None:
                 x.env[span.counter] = V(INT, at)
-            self.running = True
+            self.invariant = True
             try:
                 for inv in invariants:
                     self.prove("invariant", f"{ast.unparse(inv)} ({when})", inv, self.contract(inv, x), x)
+                    if any(isinstance(n, ast.Name) and n.id == "old" for n in ast.walk(inv)):
+                        self.as_python(inv, x)
             finally:
-                self.running = False
+                self.invariant = False
 
         self.apart(s, st, known, st)
         establish(st.fork(), span.low if span else None, "before the loop")
@@ -470,11 +483,7 @@ class Run(Expressions):
         if changing:
             # Python works the invariants out after the condition. They need not hold then, but they must not fail.
             for inv in invariants:
-                self.running = True
-                try:
-                    self.contract(inv, inside.fork())
-                finally:
-                    self.running = False
+                self.as_python(inv, inside)
         start = self.measure(measure, inside) if measure is not None else None
         if span and span.counter and at is not None and span.counter in st.env and st.env[span.counter].t == INT:
             # The last number or, if there was none, what it was before.

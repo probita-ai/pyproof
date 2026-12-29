@@ -49,7 +49,7 @@ def swap(xs: list[int], i: int, j: int) -> None:
 
 Only functions with at least one of these contracts are checked. An `assert` in any other function is left alone.
 
-In a `for i in range(a, b)` loop, an invariant is also checked with `i == b`, when the loop is done. `all(...)` and `any(...)` can go over a `range`, a list, a text, a dict or a set.
+In a `for i in range(a, b)` loop, an invariant is also checked with `i == b`, when the loop is done. Python works invariants out as the loop runs, and there `old(xs)` is `xs` as it is at that moment, so `old(xs)[0]` in an invariant also needs `xs` to have an item then. `all(...)` and `any(...)` can go over a `range`, a list, a text, a dict or a set.
 
 The contracts do nothing when your program runs, but Python still works out what is passed to them, except inside `ensures(lambda ...)`. An `all(...)` there costs time.
 

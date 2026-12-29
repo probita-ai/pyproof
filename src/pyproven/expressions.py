@@ -603,10 +603,10 @@ class Expressions(Values):
         if len(e.args) != 1 or e.keywords or st.old is None or not self.pure:
             raise Unsupported(e, "old(...) takes one value, inside ensures(...) or invariant(...)")
         if self.running:
-            # An invariant is worked out as the loop runs, with what is in old(...) as it is then. That must not fail either.
-            self.ev(e.args[0], st, hint)
+            v = self.ev(e.args[0], st, hint)
+            return V(v.t, self.look(v, st), True)
         for n in ast.walk(e.args[0]):
-            if self.running and isinstance(n, ast.Name) and n.id in self.reassigned:
+            if self.invariant and isinstance(n, ast.Name) and n.id in self.reassigned:
                 raise Unsupported(e, f"`{n.id}` is given another value in this function, so old({n.id}) is not clear; use another variable")
         heap, old = st.heap, st.old
         st.heap, st.old = old, None
@@ -618,6 +618,8 @@ class Expressions(Values):
 
     reassigned: set[str] = set()
     # Set while reading an invariant.
+    invariant = False
+    # Set while reading an invariant the way Python does when the loop runs: there, old(x) is x as it is at that moment.
     running = False
 
     def arguments(self, order: list[str], positional: int, only: set[str], e: ast.Call, what: str) -> dict[str, ast.expr]:
