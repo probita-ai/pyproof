@@ -843,9 +843,9 @@ class Run(Expressions):
                 self.views = views
                 for f in ({i for m, i in touched(original) if m == n} if v.t.kind == "object" else {None}):
                     self.held(v, e, f)
-            if any(m != n and isinstance(w, Ref) and w.id == v.id for m, w in args.items()):
+            if any(m != n and isinstance(w, Ref) and self.together_with(v.id, w.id) for m, w in args.items()):
                 raise Unsupported(e, f"{name} changes {n}, so the same one cannot also be given as another argument")
-            if any(m != n and isinstance(w, V) and w.inner and came_from.get(m, v.id) == v.id for m, w in args.items()):
+            if any(m != n and isinstance(w, V) and w.inner and self.together_with(v.id, came_from.get(m, v.id)) for m, w in args.items()):
                 raise Unsupported(e, f"{name} changes {n}, and another argument may hold it too; pass a copy")
         if not original.home.library:
             self.calls.add(original)
@@ -914,6 +914,15 @@ class Run(Expressions):
             return V(r.t, r.e, True)
         return r
 
+
+    def together_with(self, a: int, b: int) -> bool:
+        """Whether one of these is the other, or a part of it."""
+        def around(i: int | None) -> Iterator[int]:
+            while i is not None:
+                yield i
+                i = self.part_of.get(i)
+
+        return a in around(b) or b in around(a)
 
     def anything(self, n: str, v: Ref, g: Function, st: State) -> z3.ExprRef:
         """What a call may leave in something that it changes."""

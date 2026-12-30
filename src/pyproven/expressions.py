@@ -279,12 +279,13 @@ class Expressions(Values):
         self.code(at, "change anything")
         found = self.path(x, st)
         if not found or found[2].kind not in CHANGING:
-            raise Unsupported(at, f"this cannot be changed here: {ast.unparse(at)}")
+            raise Unsupported(at, f"this can only change something that has a name, or that is in a list, dict or object with a name: {ast.unparse(at)}")
         root, steps, t = found
         self.held(root, at, self.field(steps))
         before = self.look(root, st)
         was = self.inside(before, steps)
         inner = self.keep(t, was, st)
+        self.part_of[inner.id] = root.id
         yield inner
         new = st.heap.pop(inner.id)
         if not self.look(root, st).eq(before):
@@ -896,7 +897,7 @@ class Expressions(Values):
             return t.args[t.fields.index(x.attr)] if x.attr in t.fields else None
         return t.args[-1] if t and t.kind in ("list", "dict") else None
 
-    def own_method(self, e: ast.Call, f: ast.Attribute, v: Value, st: State) -> Value:
+    def own_method(self, e: ast.Call, f: ast.Attribute, v: Value, views: int, st: State) -> Value:
         """Call a method that a class has itself."""
         g = self.m.project.methods.get(v.t, {}).get(f.attr)
         if not isinstance(g, Function):
@@ -909,7 +910,8 @@ class Expressions(Values):
             if isinstance(v, V) and v.inner and next(iter(g.params)) in g.modifies:
                 if g.raises:
                     raise Unsupported(e, f"{g.name} changes `{name}` and can raise an error, so `{name}` needs to be a variable or parameter here")
-                self.views = 0
+                # The object itself is not held any more, but what was looked at before it still is.
+                self.views = views
                 with self.within(f.value, e, st) as inner:
                     st.env[name] = inner
                     return self.apply(g.name, g, e, st, this)
@@ -922,8 +924,9 @@ class Expressions(Values):
                 st.env[name] = before
 
     def method(self, e: ast.Call, f: ast.Attribute, st: State) -> Value:
+        views = self.views
         if (found := self.kind_at(f.value, st)) and found.fields:
-            return self.own_method(e, f, self.ev(f.value, st), st)
+            return self.own_method(e, f, self.ev(f.value, st), views, st)
         if e.keywords or any(isinstance(a, ast.Starred) for a in e.args):
             raise Unsupported(e, f"this call is not supported: {ast.unparse(e)}")
         if isinstance(f.value, (ast.Subscript, ast.Attribute)) and f.attr in {n for _, n in CHANGES} and (found := self.kind_at(f.value, st)) and found.kind not in ("record", "object"):
@@ -935,7 +938,7 @@ class Expressions(Values):
         if v.t.kind == "optional":
             v = self.fit(v, v.t.args[0], f.value, st)
         if v.t.fields:
-            return self.own_method(e, f, v, st)
+            return self.own_method(e, f, v, views, st)
         t, name, args = v.t, f.attr, e.args
         if t == STR and len(args) == 1 and name in ("startswith", "endswith", "find", "removeprefix", "removesuffix"):
             x = self.plain(args[0], STR, st)

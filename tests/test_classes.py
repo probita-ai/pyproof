@@ -276,3 +276,96 @@ def test_methods_from_other_files(tmp_path) -> None:  # type: ignore[no-untyped-
     (tmp_path / "shop" / "cart.py").write_text(CART.replace("self.prices.append(n)", "pass"))
     r = subprocess.run([sys.executable, "-m", "pyproven", "check", "."], cwd=tmp_path, capture_output=True, text=True)
     assert r.returncode == 1 and "conditional" in r.stdout, r.stdout
+
+
+# Found in a review: each of these was proved, and is not what Python does.
+PARTS = '''
+from dataclasses import dataclass, field
+from pyproven import ensures, modifies, old, requires
+
+
+@dataclass
+class A:
+    v: int = 0
+    log: list[int] = field(default_factory=list)
+
+    def put(self, x: int) -> list[int]:
+        modifies(self)
+        ensures(lambda r: r == [x] and len(self.log) == len(old(self.log)) + 1 and self.log[-1] == x)
+        ensures(lambda r: all(self.log[i] == old(self.log)[i] for i in range(len(self.log) - 1)))
+        self.log.append(x)
+        return [x]
+
+    def bump(self, others: "list[A]") -> int:
+        modifies(self)
+        requires(len(others) == 1)
+        ensures(lambda r: r == old(others)[0].v and self.v == old(self.v) + 1)
+        self.v += 1
+        return others[0].v
+
+    def maybe(self, others: "list[A] | None") -> int:
+        modifies(self)
+        requires(others is not None and len(others) == 1)
+        ensures(lambda r: r == old(others[0].v) and self.v == old(self.v) + 1)
+        self.v += 1
+        return others[0].v
+
+    def among(self, others: "dict[int, A]") -> int:
+        modifies(self)
+        requires(1 in others)
+        ensures(lambda r: r == old(others)[1].v and self.v == old(self.v) + 1)
+        self.v += 1
+        return others[1].v
+
+
+def grow(h: list[list[int]]) -> None:
+    requires(len(h) > 0)
+    modifies(h)
+    ensures(lambda: len(h) == len(old(h)))
+    h[0].append(1)
+
+
+def made() -> list[list[int]]:
+    ensures(lambda r: r == [[0]])
+    return [[0]]
+
+
+def two() -> tuple[list[list[int]], list[list[int]]]:
+    ensures(lambda r: r == ([[0]], [[0]]))
+    g = [[0]]
+    return g, list(g)
+'''
+
+
+@pytest.mark.parametrize("body", [
+    "g = [[0]]\n    h = list(g)\n    h[0].append(1)\n    return len(g[0]) == 1",
+    "g = [[0]]\n    h = g[:]\n    g[0].append(1)\n    return len(h[0]) == 1",
+    "g = [[0]]\n    h = g + g\n    h[0].append(1)\n    return len(g[0]) == 1",
+    "g = {1: [0]}\n    h = dict(g)\n    h[1].append(1)\n    return len(g[1]) == 1",
+    "g = [A()]\n    h = g.copy()\n    h[0].v = 5\n    return g[0].v == 0",
+    "g = [[0]]\n    grow(list(g))\n    return len(g[0]) == 1",
+    "g = [[0]]\n    h = list(g)\n    grow(h)\n    return len(g[0]) == 1",
+    "g = made()\n    h = list(g)\n    h[0].append(1)\n    return len(g[0]) == 1",
+    "g = [[0]]\n    a, b = list(g), list(g)\n    a[0].append(1)\n    return len(b[0]) == 1",
+    "g, h = two()\n    g[0].append(1)\n    return len(h[0]) == 1",
+    "a = [A()]\n    return not (a[0].log == a[0].put(1))",
+    "a = [A()]\n    return a[0].bump(a) == 0",
+    "a = [A()]\n    return a[0].maybe(a) == 0",
+    "a = {1: A()}\n    return a[1].among(a) == 0",
+    "g = [[0]]\n    try:\n        h = g[:]\n        return len(h[0]) == 1\n    finally:\n        g[0].append(1)\n    return len(g[0]) == 1",
+])
+def test_two_names_for_a_part(body: str) -> None:
+    source = f"{PARTS}\n\ndef f() -> bool:\n    ensures(lambda r: r)\n    {body}\n"
+    space: dict[str, object] = {"__name__": "x"}
+    exec(source.replace("from __future__", ""), space)
+    if space["f"]() is True:  # type: ignore[operator]
+        assert "finally" in body
+        return
+    r = next(r for r in check(source, 5000) if r.name == "f")
+    assert r.status != "verified", source
+
+
+def test_copies_that_are_fine() -> None:
+    for body in ("a = [A(), A(3)]\n    n = a[0].bump([A(7)])\n    return n == 7 and a[0].v == 1 and a[1].v == 3", "xs = [1]\n    ys = list(xs)\n    ys.append(2)\n    return len(xs) == 1", "g = [[0], [1]]\n    return len(g[1:]) == 1"):
+        r = next(r for r in check(f"{PARTS}\n\ndef f() -> bool:\n    ensures(lambda r: r)\n    {body}\n", 5000) if r.name == "f")
+        assert r.status == "verified", (body, r)

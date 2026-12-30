@@ -55,9 +55,12 @@ class Writer:
         self.params = {k: t for k, t in TYPES.items() if k in ("n", "a") or r.random() < 0.55}
         self.objects = [x for x in ("a", "b") if x in self.params] + (["h[0]", "h[-1]"] if "h" in self.params else [])
         self.made = 0
+        # Some have lists inside lists that no one else has, and copies of those.
+        self.local = [x for x in ("kg", "kh") if r.random() < 0.4]
+        self.objects += ["kh[0]", "kh[-1]"] if "kh" in self.local else []
 
     def lists(self) -> list[str]:
-        out = [f"{q}.xs" for q in self.objects] + (["xs"] if "xs" in self.params else []) + (["g[0]", "g[-1]"] if "g" in self.params else [])
+        out = [f"{q}.xs" for q in self.objects] + (["xs"] if "xs" in self.params else []) + (["g[0]", "g[-1]"] if "g" in self.params else []) + (["kg[0]", "kg[-1]"] if "kg" in self.local else [])
         return out
 
     def number(self) -> str:
@@ -80,6 +83,9 @@ class Writer:
         r, q, xs = self.r, self.r.choice(self.objects), self.r.choice(self.lists())
         more = [f"h.append({self.object()})", "h.pop()", f"h[0] = {self.object()}", f"h = {r.choice(['h[0:]', 'list(h)', 'h + h', '[a]'])}", "h[0], h[-1] = h[-1], h[0]"] if "h" in self.params else []
         more += [f"g.append({self.list_of()})", f"g[0] = {self.list_of()}", "g.pop()", f"g = {r.choice(['g[0:]', 'list(g)', 'g + g'])}"] if "g" in self.params else []
+        for x in self.local:
+            other = self.r.choice(["list({})", "{}[0:]", "{}.copy()", "{} + {}"]).format(x, x)
+            more += [f"{x} = {other}", f"k2 = {other}", f"k2 = {other}", f"k2[0]{'.n = 9' if x == 'kh' else '.append(9)'}", f"{x}.append({self.object() if x == 'kh' else self.list_of()})"]
         return r.choice([
             f"{q}.n = {self.number()}", f"{q}.n += {self.number()}", f"{q}.xs = {self.list_of()}", f"{xs}.append({self.number()})", f"{xs}[0] = {self.number()}", f"{xs}[-1] += {self.number()}", f"{xs} += {self.list_of()}",
             f"{q}.note({self.number()})", f"n = {q}.grab()", f"n = {self.number()} + {self.number()}", f"n = {q}.both({self.number()})", f"trade({q}, {r.choice(self.objects)})", f"{q}.n, {q}.xs = {self.number()}, {self.list_of()}",
@@ -101,8 +107,8 @@ class Writer:
         """Looks at something and changes it, or what it is in, in one statement."""
         r, q = self.r, self.r.choice(self.objects)
         xs = r.choice(self.lists())
-        change = f"{xs}.pop()" if r.random() < 0.4 else r.choice([f"{q}.add(1)", f"{xs}.pop()", f"push({xs}, n)", *(["reach(h, 3)", "h.pop().n"] if "h" in self.params else []), *(["len(g.pop())", "g[0].pop()"] if "g" in self.params else [])])
-        look = r.choice([f"both_of({xs}, {change})", f"{q}.both({change})", f"len({xs}) + {change}", f"{q}.n + {change}", f"({xs} + [{change}])[0]", f"[{xs}, [{change}]][0][0]"])
+        change = f"{xs}.pop()" if r.random() < 0.4 else r.choice([f"{q}.add(1)", f"{xs}.pop()", f"push({xs}, n)", *([f"h[0].beside(h)", "h[-1].beside(h)"] if "h" in self.params else []), *(["kh[0].beside(kh)"] if "kh" in self.local else []), *(["reach(h, 3)", "h.pop().n"] if "h" in self.params else []), *(["len(g.pop())", "g[0].pop()"] if "g" in self.params else [])])
+        look = r.choice([f"both_of({xs}, {change})", f"{q}.both({change})", f"len({xs}) + {change}", f"{q}.n + {change}", f"({xs} + [{change}])[0]", f"[{xs}, [{change}]][0][0]", f"(1 if {xs} == {q}.logged(n) else 0)"])
         return f"n = {look}"
 
     def block(self, pad: str, depth: int, loop: bool = False) -> list[str]:
@@ -151,6 +157,23 @@ def value(r: random.Random, t: str) -> Any:
     return numbers()
 
 
+PART = '''
+    def logged(self, k: int) -> list[int]:
+        modifies(self)
+        ensures(lambda r: r == [k] and self.n == old(self.n) and len(self.xs) == len(old(self.xs)) + 1 and self.xs[-1] == k and all(self.xs[i] == old(self.xs)[i] for i in range(len(self.xs) - 1)))
+        self.xs.append(k)
+        return [k]
+
+    def beside(self, h: "list[Q]") -> int:
+        modifies(self)
+        ensures(lambda r: r == (old(h)[0].n if len(h) > 0 else 0) and self.n == old(self.n) + 1)
+        self.n += 1
+        return h[0].n if h else 0
+
+'''
+START = START.replace("\n\ndef trade(", PART + "\ndef trade(", 1)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--seed", type=int, default=random.randrange(10**6))
@@ -163,7 +186,7 @@ def main() -> int:
     problems = 0
     while time.monotonic() < end:
         w = Writer(r)
-        body = ["    c = Q(2, [n])", "    ys = [3]", *w.block("    ", 2)]
+        body = ["    c = Q(2, [n])", "    ys = [3]", *[{"kg": "    kg = [[n], [1, 2]]", "kh": "    kh = [Q(n, [1]), Q(2, [])]"}[x] for x in w.local], *w.block("    ", 2)]
         inputs = {n: value(r, t) for n, t in w.params.items()}
         changed = [n for n in w.params if n != "n"]
         head = f"def f({', '.join(f'{n}: {t}' for n, t in w.params.items())}) -> int:\n" + "".join(f"    requires({base.same(n, v)})\n" for n, v in inputs.items())

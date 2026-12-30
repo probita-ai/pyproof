@@ -122,6 +122,8 @@ class Values:
         # How many lists inside others the current statement has looked at and may still be holding.
         self.views = 0
         # What the loops around this go through, with the field if it is a part of an object. -1 if it is not known what it is.
+        # While a part of something is being changed under a name of its own: what it is a part of.
+        self.part_of: dict[int, int] = {}
         self.going: list[tuple[int, int | None]] = []
         # The fields of parameters that this changes, by the name of the parameter and their place.
         self.touched: set[tuple[str, int]] = set()
@@ -174,12 +176,13 @@ class Values:
                 # It is not known which of them this is a part of.
                 self.packed += st.heap.items()
         if changeable(v.t) and shared and self.tracking and not self.pure and not self.returning:
-            raise Unsupported(at, f"this could still be changed from outside; put a copy in, such as list(...): {ast.unparse(at)}")
+            flat = v.t.kind in ("list", "dict", "set") and not any(map(changeable, v.t.args))
+            raise Unsupported(at, f"this could still be changed from outside; put a copy in{f', such as {v.t.kind}({ast.unparse(at)})' if flat else ''}: {ast.unparse(at)}")
         return V(v.t, self.look(v, st), changeable(v.t) and shared)
 
     def lent(self, *vs: Value) -> bool:
-        """Whether a copy of these still holds lists that something else has too."""
-        return any(changeable(v.t.args[0]) and (v.inner if isinstance(v, V) else v.id in self.foreign) for v in vs if v.t.kind == "list") or any(changeable(v.t.args[1]) and (v.inner if isinstance(v, V) else v.id in self.foreign) for v in vs if v.t.kind == "dict")
+        """Whether a copy of these holds lists that something else has too. A copy of a list with a name always does."""
+        return any(changeable(v.t.args[-1]) and (isinstance(v, Ref) or v.inner) for v in vs if v.t.kind in ("list", "dict"))
 
     # ---- types ----
 
