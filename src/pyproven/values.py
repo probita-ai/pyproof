@@ -121,11 +121,13 @@ class Values:
         self.packed: list[tuple[int, z3.ExprRef]] = []
         # How many lists inside others the current statement has looked at and may still be holding.
         self.views = 0
-        # What the loops around this go through, with the field if it is a part of an object. -1 if it is not known what it is.
         # While a part of something is being changed under a name of its own: what it is a part of.
         self.part_of: dict[int, int] = {}
         # And in which of its fields.
         self.part_in: dict[int, int | None] = {}
+        # Those in which another list or object was put, even if it is equal to the one before.
+        self.swapped: set[int] = set()
+        # What the loops around this go through, with the field if it is a part of an object. -1 if it is not known what it is.
         self.going: list[tuple[int, int | None]] = []
         # The fields of parameters that this changes, by the name of the parameter and their place.
         self.touched: set[tuple[str, int]] = set()

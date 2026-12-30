@@ -295,7 +295,7 @@ class Expressions(Values):
         new = st.heap.pop(inner.id)
         if not self.look(root, st).eq(before):
             raise Unsupported(at, f"the values used here change `{ast.unparse(x)}` as well; work them out first")
-        if not new.eq(was):
+        if not new.eq(was) or inner.id in self.swapped:
             self.write(root, self.rebuilt(before, steps, new), at, st)
 
     def field(self, steps: list[Step]) -> int | None:

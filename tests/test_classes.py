@@ -517,3 +517,101 @@ def f() -> bool:
     assert space["f"]() is False, body  # type: ignore[operator]
     got = {r.name: r.status for r in check(source, 5000)}
     assert got.pop("f") != "verified" and set(got.values()) == {"verified"}, got
+
+
+BOXES = '''
+from dataclasses import dataclass, field
+from pyproven import ensures, modifies, requires
+
+
+@dataclass
+class Box:
+    items: list[int]
+    names: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass
+class S:
+    box: Box
+
+    def swap(self) -> int:
+        ensures(lambda r: r == 0)
+        self.box.items = list(self.box.items)
+        return 0
+
+
+def quiet(s: S) -> int:
+    ensures(lambda r: r == 0)
+    s.box.items = list(s.box.items)
+    return 0
+
+
+def each(ss: list[S]) -> int:
+    ensures(lambda r: r == 0)
+    for s in ss:
+        s.box.items = list(s.box.items)
+    return 0
+
+
+def whole(s: S) -> int:
+    ensures(lambda r: r == 0)
+    s.box = Box(list(s.box.items), dict(s.box.names))
+    return 0
+
+
+def said(s: S) -> int:
+    modifies(s)
+    ensures(lambda r: r == 0 and s.box.items == old(s.box.items))
+    s.box.items = list(s.box.items)
+    return 0
+
+
+def push(s: S) -> None:
+    modifies(s)
+    requires(len(s.box.items) == 0)
+    ensures(lambda: len(s.box.items) == 1)
+    s.box.items.append(said(s))
+
+
+def push_after(s: S) -> None:
+    modifies(s)
+    requires(len(s.box.items) == 0)
+    ensures(lambda: len(s.box.items) == 1)
+    n = said(s)
+    s.box.items.append(n)
+
+
+def same_number(s: S) -> None:
+    modifies(s)
+    ensures(lambda: "a" not in s.box.names)
+    if "a" in s.box.names:
+        del s.box.names["a"]
+
+
+def forget(b: Box, k: str) -> None:
+    requires(k in b.names)
+    modifies(b)
+    ensures(lambda: k not in b.names and b.items == old(b.items))
+    del b.names[k]
+
+
+def forget_missing(b: Box, k: str) -> None:
+    modifies(b)
+    del b.names[k]
+
+
+def forget_quietly(b: Box, k: str) -> None:
+    requires(k in b.names)
+    del b.names[k]
+'''.replace("modifies, requires", "modifies, old, requires")
+
+
+def test_an_equal_copy_deep_inside_needs_modifies() -> None:
+    got = {r.name: r for r in check(BOXES)}
+    for name in ("S.swap", "quiet", "each", "whole", "forget_quietly"):
+        assert got[name].status == "unsupported", name
+    assert "add modifies(s)" in str(got["quiet"])
+    assert got["push"].status != "verified"
+    for name in ("said", "push_after", "same_number", "forget"):
+        assert got[name].status == "verified", (name, got[name])
+    assert got["forget_missing"].status == "not proved"

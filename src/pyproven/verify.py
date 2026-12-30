@@ -284,7 +284,7 @@ class Run(Expressions):
                     self.assign(s.target, s.value, st)
             case ast.AugAssign():
                 self.change(s, st)
-            case ast.Delete(targets=[ast.Subscript(value=ast.Subscript()) as target]):
+            case ast.Delete(targets=[ast.Subscript(value=ast.Subscript() | ast.Attribute()) as target]):
                 with self.within(target.value, s, st) as inner:
                     self.leave_out(inner, target, s, st)
             case ast.Delete(targets=[ast.Subscript() as target]):
@@ -562,6 +562,8 @@ class Run(Expressions):
         """Another list or object is put in here. It may be equal to the one before, but it is not the same one, which
         matters to callers that are about to change that."""
         i = c.id
+        if changeable(t):
+            self.swapped.add(i)
         while i in self.part_of:
             i, field = self.part_of[i], self.part_in[i]
         if changeable(t) and field is not None:
