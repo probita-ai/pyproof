@@ -72,8 +72,7 @@ class Project:
         self.runs: dict[Function, Run] = {}
         # Which file imports from which, and the folder that the import started from if it was not a relative one.
         self.edges: list[tuple[Module, Module, Path | None]] = []
-        self.twice: set[Module] = set()
-        # The same for the files that run with each one, asked for if there are any.
+        # Filled in for all files at once.
         self.doubles: dict[Module, set[Module]] = {}
         self.origins: dict[tuple[Module, str], tuple[Module, str] | str] = {}
         self.closed: dict[Module, set[Module]] = {}
@@ -135,6 +134,8 @@ class Project:
     def edge(self, m: Module, found: tuple[Path, Path | None] | Module | str) -> None:
         if isinstance(found, tuple) and isinstance(x := self.read(found[0]), Module):
             self.edges.append((m, x, found[1]))
+            # The packages on the way get their names from the same import.
+            self.edges += [(m, p, found[1]) for q in self.packages(*found) if isinstance(p := self.read(q), Module)]
 
     def names_from(self, m: Module, s: ast.ImportFrom) -> None:
         first = s.module.split(".") if s.module else []
@@ -339,7 +340,6 @@ class Project:
 
     def link(self) -> None:
         """Work out what the names in all files mean, now that the files are there."""
-        self.twice = self.under_two_names(set(self.everything))
         settle(self.everything)
         for m in self.everything:
             m.prepare()
@@ -526,31 +526,60 @@ class Project:
         return next((why for x in t.args if (why := self.copies(m, x))), None)
 
     def doubled(self, m: Module) -> set[Module]:
-        """The files that Python loads twice in a program that uses this one."""
-        if not self.twice:
-            return self.twice
-        if m not in self.doubles:
-            self.doubles[m] = self.under_two_names(self.running(m))
+        """The files that Python loads twice in some program that this one is a part of."""
+        if not self.doubles:
+            self.doubles = {x: set() for x in self.everything}
+            done = set()
+            users: dict[Module, set[Module]] = {x: set() for x in self.everything}
+            for x in self.everything:
+                for y in self.running(x):
+                    users[y].add(x)
+            # Where the imports of each package start from, in any program.
+            known: dict[Path, set[Path]] = {}
+            for _, x, base in self.edges:
+                # A script that imports what is next to it says nothing about how others import a package.
+                if base and x.path and self.outside(x.path).is_relative_to(base):
+                    known.setdefault(self.outside(x.path), set()).add(base)
+            # In a fixed order, since any file of a cycle can be the first.
+            for x in sorted(self.everything, key=lambda m: str(m.path)):
+                parts = frozenset(self.running(x))
+                # A program starts with a file that nothing else imports, or that only those do which it imports itself.
+                if users[x] <= parts and parts not in done:
+                    done.add(parts)
+                    outer = self.outside(x.path) if x.path else Path()
+                    # Each of those is another program.
+                    for base in known.get(outer, {outer}):
+                        twice = self.under_two_names(parts, x, base)
+                        for y in parts:
+                            self.doubles[y] |= twice
         return self.doubles[m]
 
-    def under_two_names(self, among: set[Module]) -> set[Module]:
-        """Files imported as `a.b` in one place and as `b` in another. Python runs those twice, and their classes differ."""
+    def under_two_names(self, among: frozenset[Module], first: Module, start: Path) -> set[Module]:
+        """Files imported as `a.b` in one place and as `b` in another. Python runs those twice, and their classes differ.
+
+        The program starts with the `first` file, whose own package is found from the `start` folder.
+        """
         bases: dict[Module, set[Path]] = {}
         edges = [e for e in self.edges if e[0] in among]
         for _, target, base in edges:
             if base:
                 bases.setdefault(target, set()).add(base)
+        bases.setdefault(first, {start})
         # A relative import stays in the package that the file itself was imported in.
-        for m, _, base in edges:
-            if base is None and m not in bases and m.path:
-                bases[m] = {self.outside(m.path)}
-        more = True
-        while more:
-            more = False
-            for m, target, base in edges:
-                if base is None and not bases[m] <= bases.setdefault(target, set()):
-                    bases[target] |= bases[m]
-                    more = True
+        inside = [(m, target) for m, target, base in edges if base is None]
+        while True:
+            more = True
+            while more:
+                more = False
+                for m, target in inside:
+                    if m in bases and not bases[m] <= bases.setdefault(target, set()):
+                        bases[target] |= bases[m]
+                        more = True
+            # Files that are only imported inside a function or the like.
+            rest = next((m for m, _ in inside if not bases.get(m)), None)
+            if not rest:
+                break
+            bases[rest] = {self.outside(rest.path or Path())}
         return {m for m, b in bases.items() if len(b) > 1}
 
 
