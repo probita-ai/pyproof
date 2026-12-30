@@ -248,6 +248,9 @@ def page() -> str:
         "commands": ("Commands and GitHub", readme("Commands")),
         "supported": ("What it supports", readme("What it supports")),
         "handled": ("Errors that are handled", readme("Errors that are handled")),
+        "classes": ("Classes and methods", readme("Classes and methods")),
+        "generic": ("Any type, and functions as arguments", readme("Any type, and functions as arguments")),
+        "async": ("Functions that wait", readme("Functions that wait")),
         "files": ("Other files", readme("Other files")),
         "limits": ("Limits", "<p>A proof relies on these:</p>" + readme("Limits")),
         "library": ("Use the library", f"""
@@ -258,9 +261,9 @@ from pyproven.std.ints import clamp
 
 index_of([4, 7], 7)  <i># 1</i>
 clamp(15, 0, 10)  <i># 10</i></pre>
-<p>Lists, dicts and sets here hold whole numbers, and keys are texts, because generic functions are not supported yet.</p>"""),
+<p>Lists, dicts and sets here hold whole numbers, and keys are texts, because they were written before generic functions were supported.</p>"""),
     }  # fmt: skip
-    first = ["start", "contracts", "results", "commands", "supported", "handled", "files", "limits"]
+    first = ["start", "contracts", "results", "commands", "supported", "handled", "classes", "generic", "async", "files", "limits"]
     section = lambda k: f'<section id="{k}" class="guide">\n<h2>{guide[k][0]}</h2>{guide[k][1]}\n</section>'  # noqa: E731
     return f"""<!DOCTYPE html>
 <html lang="en">

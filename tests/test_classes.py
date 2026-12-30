@@ -258,3 +258,21 @@ def test_a_remembered_proof_sees_a_changed_method(tmp_path) -> None:  # type: ig
         file.write_text(body + use)
         r = subprocess.run([sys.executable, "-m", "pyproven", "check", "a.py"], cwd=tmp_path, capture_output=True, text=True)
         assert (r.returncode == 0) == ok, r.stdout
+
+
+def test_methods_from_other_files(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    import subprocess
+    import sys
+
+    (tmp_path / "shop").mkdir()
+    (tmp_path / "pyproject.toml").write_text("")
+    (tmp_path / "shop" / "__init__.py").write_text("")
+    (tmp_path / "shop" / "cart.py").write_text(CART)
+    app = "from pyproven import ensures, modifies, old\nfrom shop.cart import Cart\n\n\ndef two(c: Cart) -> None:\n    modifies(c)\n    ensures(lambda: len(c.prices) == len(old(c.prices)) + 2 and c.owner == old(c.owner))\n    c.add(1)\n    c.add(2)\n"
+    (tmp_path / "app.py").write_text(app)
+    for more in ([], ["--no-cache"], ["--jobs", "3", "--no-cache"], []):
+        r = subprocess.run([sys.executable, "-m", "pyproven", "check", ".", *more], cwd=tmp_path, capture_output=True, text=True)
+        assert r.returncode == 0 and "Cart.add" in r.stdout and "2 verified" in r.stdout, r.stdout
+    (tmp_path / "shop" / "cart.py").write_text(CART.replace("self.prices.append(n)", "pass"))
+    r = subprocess.run([sys.executable, "-m", "pyproven", "check", "."], cwd=tmp_path, capture_output=True, text=True)
+    assert r.returncode == 1 and "conditional" in r.stdout, r.stdout
