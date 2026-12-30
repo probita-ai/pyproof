@@ -23,7 +23,6 @@ jobs:
       - run: python3 -m venv .venv && .venv/bin/pip install -q -e . "pytest>=8" build
       - run: .venv/bin/pytest -q
       - run: .venv/bin/python tests/fuzz.py --count 200
-      - run: .venv/bin/python tests/fuzz_values.py --count 150
       - run: .venv/bin/python tests/fuzz_modules.py --count 1000
       - run: .venv/bin/python tests/fuzz_modules.py --count 1000 --classes
       - run: .venv/bin/python -m build
@@ -31,8 +30,21 @@ jobs:
         with:
           name: dist
           path: dist
+  # Each time with programs of its own.
+  values:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      matrix:
+        part: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: python3 -m venv .venv && .venv/bin/pip install -q -e .
+      - run: .venv/bin/python tests/fuzz_values.py --count 50
   publish:
-    needs: build
+    needs: [build, values]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: pypi

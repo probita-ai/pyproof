@@ -14,12 +14,25 @@ jobs:
       - run: python3 -m venv .venv && .venv/bin/pip install -q -e . "pytest>=8"
       - run: .venv/bin/pytest -q
       - run: .venv/bin/python tests/fuzz.py --count 100
-      - run: .venv/bin/python tests/fuzz_values.py --count 60
       - run: .venv/bin/python tests/fuzz_modules.py --count 300
       - run: .venv/bin/python tests/fuzz_modules.py --count 300 --classes
-      - run: .venv/bin/python tests/fuzz_classes.py --seconds 60
-      - run: .venv/bin/python tests/all_pairs.py --part 1/12
       - run: .venv/bin/pyproven check examples
+  # The slow testers, side by side.
+  slow:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        run:
+          - fuzz_values.py --count 60
+          - fuzz_classes.py --seconds 60
+          - all_pairs.py --part 1/24
+          - all_pairs.py --part 13/24
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 -m venv .venv && .venv/bin/pip install -q -e .
+      - run: .venv/bin/python tests/${{ matrix.run }}
   # The action as others use it. The version is one that is on PyPI, so this also works before a release.
   # It checks a file without newer features, which that version would refuse.
   action:
