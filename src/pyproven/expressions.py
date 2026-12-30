@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import z3
 
 from .module import BUILTINS, CONTRACTS, Function, Unsupported, dotted
-from .types import BOOL, FLOAT, INT, KEYS, NONE, STR, Type, changeable, facts, has_float, is_nothing, make, part, payload, size, some, nothing, sort, text
+from .types import BOOL, FLOAT, INT, NONE, STR, Type, can_be_key, changeable, facts, has_float, is_nothing, make, part, payload, size, some, nothing, sort, text
 from .values import NOTHING, NeedsTracking, Ref, State, V, Value, Values
 
 ROUND = z3.RNE()
@@ -75,6 +75,8 @@ class Expressions(Values):
         if isinstance(x, ast.BoolOp):
             return self.both(x.op, x.values, st)
         v = self.ev(x, st, BOOL)
+        if v.t.kind == "var" or (v.t.kind == "optional" and v.t.args[0].kind == "var"):
+            raise Unsupported(x, f"whether a value of any type counts as true is not known: {ast.unparse(x)}")
         return self.holds(v.t, self.look(v, st))
 
     def holds(self, t: Type, e: z3.ExprRef) -> z3.BoolRef:
@@ -122,6 +124,8 @@ class Expressions(Values):
                 return V(STR, self.joined(e, st))
             case ast.Name(id=name):
                 if name in st.env:
+                    if st.env[name].t.kind == "call":
+                        raise Unsupported(e, f"`{name}` is a function, which can only be called or given to another function")
                     return st.env[name]
                 if name in st.errors:
                     raise Unsupported(e, f"`{name}` is an error, which can only be used in the message of another one, as in f\"...{{{name}}}\" or str({name})")
@@ -355,7 +359,7 @@ class Expressions(Values):
                 pairs.append((self.look(self.fit(a, k, x, st), st), b.e))
             if k is None or w is None:
                 raise Unsupported(e, "give this empty dict a type, as in `d: dict[str, int] = {}`")
-            if k not in KEYS or w == NONE:
+            if not can_be_key(k) or w == NONE:
                 raise Unsupported(e, f"a dict from {k} to {w} is not supported")
             t = Type("dict", (k, w))
             now = make(t, z3.K(sort(k), z3.BoolVal(False)), self.any_array(k, w), z3.IntVal(0))
@@ -373,7 +377,7 @@ class Expressions(Values):
             items.append(w.e)
         if want is None:
             raise Unsupported(e, "give this empty list a type, as in `out: list[int] = []`")
-        if want == NONE or (kind == "set" and want not in KEYS):
+        if want == NONE or (kind == "set" and not can_be_key(want)):
             raise Unsupported(e, f"a {kind} of {want} is not supported")
         t = Type(kind, (want,))
         if kind == "set":
@@ -666,6 +670,8 @@ class Expressions(Values):
     def call(self, name: str, e: ast.Call, st: State, hint: Type | None) -> Value:
         if name in CONTRACTS:
             raise Unsupported(e, f"{name}(...) must be a statement of its own")
+        if name in st.env and (v := st.env[name]).t.kind == "call":
+            return self.ask(v, e, st)
         if name in self.local or name in st.env:
             raise Unsupported(e, f"`{name}` is a variable here")
         if name == "old":
@@ -680,6 +686,13 @@ class Expressions(Values):
             raise Unsupported(e, f"`{name}` cannot be used: {bad}" if bad else f"`{name}` has no contract that is known here")
         self.code(e, f"call `{name}`")
         return self.apply(name, g, e, st)
+
+    def ask(self, f: Value, e: ast.Call, st: State) -> V:
+        """Call a function that was given as an argument. All that is known of it is that it gives an answer for every value."""
+        *takes, gives = f.t.args
+        if e.keywords or len(e.args) != len(takes) or any(isinstance(x, ast.Starred) for x in e.args):
+            raise Unsupported(e, f"this function takes {len(takes)} value{'s' if len(takes) > 1 else ''}, by place: {ast.unparse(e)}")
+        return V(gives, z3.Select(self.look(f, st), *[self.plain(x, t, st) for x, t in zip(e.args, takes)]))
 
     def elsewhere(self, e: ast.Attribute, st: State) -> str | None:
         """The name of something in another file, such as `prices.total`, unless `prices` is a variable here."""

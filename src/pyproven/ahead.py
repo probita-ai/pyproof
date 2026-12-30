@@ -22,7 +22,7 @@ from pathlib import Path
 
 from .module import Function, Module, Report, dotted
 from .project import Files, Project
-from .verify import Run, makes_new
+from .verify import Run, compares, makes_new
 
 DAYS = 60 * 24 * 60 * 60
 
@@ -32,6 +32,7 @@ class Done:
     """What is needed of a run that was made somewhere else."""
 
     calls: set[Function]
+    passed: set[Function]
     loops_end: bool
 
 
@@ -59,7 +60,7 @@ def meaning(m: Module, names: list[str]) -> list[object]:
         if n in m.functions:
             g = m.functions[n]
             contract = [s for s in g.node.body if isinstance(s, ast.Expr) and s not in g.body]
-            out.append([n, "function", ast.dump(g.node.args), repr(list(g.params.items())), repr(g.ret), [ast.dump(s) for s in contract], makes_new(g), g.home.library])
+            out.append([n, "function", ast.dump(g.node.args), repr(list(g.params.items())), repr(g.ret), [ast.dump(s) for s in contract], makes_new(g), bool(g.names) and compares(g), g.home.library])
             out.append(meaning(g.home, [x for x in names_in(g.node.args, *contract) if x not in g.home.functions]))
         elif n in m.records:
             out.append([n, "class", repr(m.records[n]), [[k, ast.dump(v)] for k, v in m.defaults[n].items()]])
@@ -70,7 +71,7 @@ def meaning(m: Module, names: list[str]) -> list[object]:
 
 
 def fingerprint(f: Function) -> str:
-    kind = [ast.dump(f.node), repr(list(f.params.items())), repr(f.ret), meaning(f.home, names_in(f.node))]
+    kind = [ast.dump(f.node), repr(list(f.params.items())), repr(f.ret), repr(f.names), meaning(f.home, names_in(f.node))]
     return hashlib.sha256(json.dumps([tools(), kind]).encode("utf-8", "surrogatepass")).hexdigest()
 
 
@@ -96,7 +97,7 @@ class Memory:
             key = self.keys[f] = fingerprint(f)
             file = self.at / key[:2] / key
             known = json.loads(file.read_text())
-            calls = {f.home.functions[n] for n in known["calls"]}
+            calls, passed = ({f.home.functions[n] for n in known[k]} for k in ("calls", "passed"))
             goals, ends = int(known["goals"]), bool(known["ends"])
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
             return None
@@ -106,7 +107,7 @@ class Memory:
             os.utime(file)
         except OSError:
             pass
-        return Done(calls, ends)
+        return Done(calls, passed, ends)
 
     def keep(self, f: Function, run: Run | Done) -> None:
         r = f.home.reports[f.node.name]
@@ -117,7 +118,7 @@ class Memory:
         try:
             file.parent.mkdir(parents=True, exist_ok=True)
             new = file.with_suffix(f".{os.getpid()}")
-            new.write_text(json.dumps({"calls": sorted(names[g] for g in run.calls), "goals": r.goals, "ends": run.loops_end}))
+            new.write_text(json.dumps({"calls": sorted(names[g] for g in run.calls), "passed": sorted(names[g] for g in run.passed), "goals": r.goals, "ends": run.loops_end}))
             new.replace(file)
         except (OSError, KeyError):
             pass
@@ -149,7 +150,8 @@ def begin(files: Files, paths: list[Path]) -> None:
     HERE[:] = [project]
 
 
-Answer = tuple[Report, list[tuple[Path, str]], bool]
+Where = list[tuple[Path, str]]
+Answer = tuple[Report, Where, Where, bool]
 
 
 def one(path: Path, name: str, timeout: int) -> Answer | None:
@@ -158,7 +160,8 @@ def one(path: Path, name: str, timeout: int) -> Answer | None:
         return None
     r = m.reports[name]
     run = Run(m.functions[name], r, timeout).go()
-    return r, [(g.home.path, g.node.name) for g in run.calls if g.home.path], run.loops_end
+    calls, passed = ([(g.home.path, g.node.name) for g in some if g.home.path] for some in (run.calls, run.passed))
+    return r, calls, passed, run.loops_end
 
 
 def needed(modules: list[Module]) -> list[Function]:
@@ -214,13 +217,11 @@ def prove_ahead(modules: list[Module], timeout: int, jobs: int, memory: Memory |
         memory.tidy()
 
 
-def take(project: Project, f: Function, r: Report, calls: list[tuple[Path, str]], loops_end: bool) -> None:
-    found = set()
-    for path, name in calls:
-        m = project.modules[path]
-        assert isinstance(m, Module)
-        found.add(m.functions[name])
+def take(project: Project, f: Function, r: Report, calls: Where, passed: Where, loops_end: bool) -> None:
+    def found(some: Where) -> set[Function]:
+        return {m.functions[name] for path, name in some if isinstance(m := project.modules[path], Module)}
+
     mine = f.home.reports[f.node.name]
     for x in fields(Report):
         setattr(mine, x.name, getattr(r, x.name))
-    project.runs[f] = Done(found, loops_end)
+    project.runs[f] = Done(found(calls), found(passed), loops_end)

@@ -12,20 +12,60 @@ import argparse
 import copy
 import random
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeVar
 
 import pyproven
 from pyproven.verify import check
 
-HEAD = """from dataclasses import dataclass
+HEAD = """from collections.abc import Callable
+from dataclasses import dataclass
+from typing import TypeVar
 from pyproven import decreases, ensures, invariant, modifies, old, raises, requires
+
+
+T = TypeVar("T")
+U = TypeVar("U")
 
 
 @dataclass(frozen=True)
 class P:
     n: int
     s: str = "z"
+
+
+def first(xs: list[T], other: T) -> T:
+    ensures(lambda r: r == (xs[0] if len(xs) > 0 else other))
+    return xs[0] if xs else other
+
+
+def twin(x: T, y: U) -> tuple[U, T]:
+    ensures(lambda r: r == (y, x))
+    return y, x
+
+
+def put(xs: list[T], x: T) -> bool:
+    modifies(xs)
+    ensures(lambda r: r == (x in old(xs)) and len(xs) == len(old(xs)) + 1 and xs[-1] == x and all(xs[i] == old(xs)[i] for i in range(len(xs) - 1)))
+    known = x in xs
+    xs.append(x)
+    return known
+
+
+def each(f: Callable[[T], U], xs: list[T]) -> list[U]:
+    ensures(lambda r: len(r) == len(xs) and all(r[i] == f(xs[i]) for i in range(len(xs))))
+    return [f(x) for x in xs]
+
+
+def ask(f: Callable[[int, T], U], n: int, x: T) -> U:
+    ensures(lambda r: r == f(n, x))
+    return f(n, x)
+
+
+def twice(n: int) -> int:
+    ensures(lambda r: r == 2 * n)
+    return n + n
 
 
 def push(xs: list[int], n: int) -> int:
@@ -123,6 +163,8 @@ class Writer:
         xs = r.choice([*self.of("list[int]")])
         ws = r.choice(self.of("list[str]"))
         d, z = r.choice(self.of("dict[str, int]")), r.choice(self.of("set[int]"))
+        if r.random() < 0.12 and depth > 0 and "lambda" not in (f := self.generic(t, depth)) * (depth < 2):
+            return f
         few = lambda u: ", ".join(go(u) for _ in range(r.randint(1, 2)))  # noqa: E731
         match t:
             case "int":
@@ -162,6 +204,30 @@ class Writer:
             case "P":
                 return r.choice([lambda: f"P({go('int')}, {go('str')})", lambda: f"P(n={go('int')})"])()
         return f"({go('int')}, {go('str')})"
+
+    def generic(self, t: str, depth: int) -> str:
+        r, go = self.r, lambda u: self.make(u, depth - 1)
+        if t.startswith("list["):
+            of = r.choice(["int", "str"])
+            return f"each({'twice' if (of, t) == ('int', 'list[int]') and r.random() < 0.3 else self.function([of], t[5:-1])}, {go(f'list[{of}]')})"
+        if t in ("int", "str") and r.random() < 0.5:
+            return f"first({go(f'list[{t}]')}, {go(t)})"
+        if r.random() < 0.3 and t != "int | None":
+            return f"twin({go('int')}, {go(t)})[0]"
+        of = r.choice(["int", "str", "P", "bool"])
+        if t == "bool" and r.random() < 0.3:
+            return r.choice([f"put(xs, {go('int')})", f"put(ws, {go('str')})"])
+        return f"ask({self.function(['int', of], t)}, {go('int')}, {go(of)})" if t in ("int", "str", "bool", "float", "P") else go(t)
+
+    def function(self, takes: list[str], gives: str) -> str:
+        """A lambda. Its variables can have the names of others."""
+        self.n += 1
+        names = [self.r.choice([f"a{self.n}", f"a{self.n}", "n"]), f"b{self.n}"][: len(takes)]
+        before = dict(self.names)
+        self.names |= dict(zip(names, takes))
+        body = self.make(gives, 1)
+        self.names = before
+        return f"lambda {', '.join(names)}: {body}"
 
     def inner(self) -> str:
         """Changes a list inside another one."""
@@ -244,7 +310,7 @@ class Writer:
                 before = dict(self.names)
                 self.names |= {i: "int"} if kind in (0, 2) else {}
                 facts = [self.make("bool", 1), f"len({xs}) == len({r.choice(self.of('list[int]'))})", f"{xs} == old({r.choice(['xs', 'ys'])})", f"len({xs}) == {i if kind in (0, 2) else 'n'}"]
-                out += [f"{pad}{head}", *[f"{pad}    invariant({f})" for f in r.sample(facts, r.randint(0, 2)) if ".pop" not in f and "push" not in f]]
+                out += [f"{pad}{head}", *[f"{pad}    invariant({f})" for f in r.sample(facts, r.randint(0, 2)) if ".pop" not in f and "push" not in f and "put" not in f]]
                 self.names |= {} if not kind else {v: "str"} if kind == 3 else {v: "str", i: "int"} if kind == 4 else {v: "int"}
                 out += self.block(pad + "    ", 1, True)
                 self.names = before
@@ -313,7 +379,7 @@ def run(source: str, inputs: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
         if not ok:
             raise Broken
 
-    env: dict[str, Any] = {n: getattr(pyproven, n) for n in pyproven.__all__} | {"dataclass": dataclass, "__name__": __name__, "requires": needed, "invariant": invariant}
+    env: dict[str, Any] = {n: getattr(pyproven, n) for n in pyproven.__all__} | {"dataclass": dataclass, "TypeVar": TypeVar, "Callable": Callable, "__name__": __name__, "requires": needed, "invariant": invariant}
     # old(...) in an invariant is the only one that is looked at while running.
     first = {f"was_{n}": copy.deepcopy(v) for n, v in inputs.items()}
     lines = [x for x in source.splitlines() if not x.startswith("from ")]

@@ -6,6 +6,7 @@ Anything unclear is refused by raising Unsupported. Nothing is guessed.
 from __future__ import annotations
 
 import ast
+import builtins
 import warnings
 from collections import Counter
 from collections.abc import Iterator
@@ -14,7 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .outward import HARMLESS, Change, Thing, changes, moves_files
-from .types import BOOL, FLOAT, INT, KEYS, NONE, STR, Type, changeable
+from .types import BOOL, FLOAT, INT, KEYS, NONE, STR, Type, can_be_key, changeable
 
 if TYPE_CHECKING:
     from .project import Project
@@ -68,6 +69,8 @@ class Function:
     modifies: list[str] = field(default_factory=list)
     decreases: ast.expr | None = None
     body: list[ast.stmt] = field(default_factory=list)
+    # The type variables, if it is generic.
+    names: dict[str, Type] = field(default_factory=dict)
 
 
 def contract_call(node: ast.AST) -> str | None:
@@ -315,13 +318,15 @@ class Module:
         if given != t and not (t.kind == "optional" and given in (NONE, t.args[0])):
             raise Unsupported(x, f"this default value is not a {t}: {ast.unparse(x)}")
 
-    def type(self, node: ast.expr | None, at: ast.AST) -> Type:
-        """What an annotation means."""
+    def type(self, node: ast.expr | None, at: ast.AST, names: dict[str, Type] | None = None) -> Type:
+        """What an annotation means. `names` are the type variables of the function it is in."""
         if node is None:
             raise Unsupported(at, "a type is needed here, such as int or list[str]")
         match node:
             case ast.Constant(value=None):
                 return NONE
+            case ast.Name(id=name) if names and name in names:
+                return names[name]
             case ast.Name(id="int" | "bool" | "str" | "float" as name):
                 self.builtin(at, name)
                 return {"int": INT, "bool": BOOL, "str": STR, "float": FLOAT}[name]
@@ -330,27 +335,59 @@ class Module:
             case ast.Attribute() if (name := dotted(node)) in self.records:
                 return self.records[name]
             case ast.BinOp(op=ast.BitOr()):
-                sides = [self.type(x, at) for x in (node.left, node.right)]
+                sides = [self.type(x, at, names) for x in (node.left, node.right)]
                 rest = [t for t in sides if t != NONE]
                 if len(rest) == 1 and rest[0].kind != "optional":
                     return Type("optional", (rest[0],))
             case ast.Subscript(value=ast.Name(id="list" | "set" as name)):
                 self.builtin(at, name)
-                t = self.type(node.slice, at)
-                if t != NONE and (name == "list" or t in KEYS):
+                t = self.type(node.slice, at, names)
+                if t != NONE and (name == "list" or can_be_key(t)):
                     return Type(name, (t,))
             case ast.Subscript(value=ast.Name(id="dict"), slice=ast.Tuple(elts=[key, value])):
                 self.builtin(at, "dict")
-                k, v = self.type(key, at), self.type(value, at)
-                if k in KEYS and v != NONE:
+                k, v = self.type(key, at, names), self.type(value, at, names)
+                if can_be_key(k) and v != NONE:
                     return Type("dict", (k, v))
             case ast.Subscript(value=ast.Name(id="tuple"), slice=ast.Tuple(elts=parts)) if len(parts) >= 2:
                 self.builtin(at, "tuple")
-                ts = tuple(self.type(p, at) for p in parts)
+                ts = tuple(self.type(p, at, names) for p in parts)
                 if NONE not in ts:
                     return Type("tuple", ts)
         why = self.unknown.get(dotted(node) or "") if isinstance(node, ast.Attribute) else None
         raise Unsupported(at, f"this type is not supported: {ast.unparse(node)}" + (f" ({why})" if why else ""))
+
+    def comes_from(self, name: str, *files: str) -> bool:
+        """Whether this name is the one imported from there, and nothing else."""
+        return self.bound[name] == 1 and any(isinstance(s, ast.ImportFrom) and s.module in files and s.level == 0 and any(a.name == name and a.asname in (None, name) for a in s.names) for s in self.tree.body)
+
+    def variables(self, f: ast.FunctionDef) -> dict[str, Type]:
+        """The type variables of a generic function: `def first[T](...)`, or `T = TypeVar("T")` where the types use it."""
+        found = []
+        for p in getattr(f, "type_params", None) or []:
+            if type(p).__name__ != "TypeVar" or p.bound or getattr(p, "default_value", None):
+                raise Unsupported(f, f"only plain type variables are supported, as in `def {f.name}[T](...)`: {ast.unparse(p)}")
+            if self.bound[p.name] or hasattr(builtins, p.name):
+                raise Unsupported(f, f"the type variable `{p.name}` needs a name that means nothing else in this file")
+            found.append(p.name)
+        a = f.args
+        used = {n.id for x in [*(p.annotation for p in [*a.posonlyargs, *a.args, *a.kwonlyargs]), f.returns] if x for n in ast.walk(x) if isinstance(n, ast.Name)}
+        for s in self.tree.body:
+            match s:
+                case ast.Assign(targets=[ast.Name(id=name)], value=ast.Call(func=ast.Name(id="TypeVar"), args=[ast.Constant(value=said), *more], keywords=options)) if name in used - set(found) and self.bound[name] == 1 and self.comes_from("TypeVar", "typing"):
+                    if said != name or more or options:
+                        raise Unsupported(f, f"only plain type variables are supported, as in `{name} = TypeVar(\"{name}\")`: {ast.unparse(s)}")
+                    found.append(name)
+        return {n: Type("var", name=n, home=f"{self.path or ''}:{f.name}") for n in found}
+
+    def parameter(self, p: ast.arg, names: dict[str, Type]) -> Type:
+        match p.annotation:
+            case ast.Subscript(value=ast.Name(id="Callable"), slice=ast.Tuple(elts=[ast.List(elts=takes), gives])) if self.comes_from("Callable", "collections.abc", "typing"):
+                ts = [self.type(x, p, names) for x in [*takes, gives]]
+                if not takes or NONE in ts or any(map(changeable, ts)):
+                    raise Unsupported(p, f"a function given as an argument must take and give back values that cannot change: {ast.unparse(p.annotation)}")
+                return Type("call", tuple(ts))
+        return self.type(p.annotation, p, names)
 
     def read(self, f: ast.FunctionDef) -> Function:
         if f.name in self.inside:
@@ -366,20 +403,21 @@ class Module:
         a = f.args
         if a.vararg or a.kwarg:
             raise Unsupported(f, "*args and **kwargs are not supported")
-        if getattr(f, "type_params", None):
-            raise Unsupported(f, "generic functions are not supported yet")
-        params = {p.arg: self.type(p.annotation, p) for p in [*a.posonlyargs, *a.args, *a.kwonlyargs]}
+        names = self.variables(f)
+        params = {p.arg: self.parameter(p, names) for p in [*a.posonlyargs, *a.args, *a.kwonlyargs]}
         if NONE in params.values():
             raise Unsupported(f, "a parameter cannot be None")
         plain = [*a.posonlyargs, *a.args]
         for p, default in [*zip(plain[len(plain) - len(a.defaults) :], a.defaults), *zip(a.kwonlyargs, a.kw_defaults)]:
             if default:
                 self.default(default, params[p.arg])
-        ret = self.type(f.returns, f)
+        ret = self.type(f.returns, f, names)
         body = list(f.body)
         if isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
             body.pop(0)
-        out = Function(self, f, params, ret, set(params) | {n for s in body for n in bound_names(s)}, body=body)
+        out = Function(self, f, params, ret, set(params) | {n for s in body for n in bound_names(s)}, body=body, names=names)
+        if clash := out.local & set(names):
+            raise Unsupported(f, f"`{min(clash)}` is both a type variable and a variable here")
         while body and (kind := contract_call(body[0])) in ("requires", "ensures", "decreases", "modifies", "raises"):
             s = body.pop(0)
             self.contract_name(s, kind, out)

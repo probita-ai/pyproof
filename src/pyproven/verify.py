@@ -8,18 +8,22 @@ from __future__ import annotations
 import ast
 import builtins
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from contextlib import contextmanager
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import z3
 
 from .expressions import Expressions, Span
 from .module import ERRORS, Failure, Function, Module, Report, Unsupported, argument, bound_names, contract_call, dotted, refuse
 from .project import Files, load
-from .types import INT, NONE, STR, Type, changeable, make, part, size
+from .types import BOOL, INT, KEYS, NONE, STR, Known, Type, changeable, has_float, has_var, learn, make, part, size, sort, swap, var_as_key
 from .values import NOTHING, Frame, NeedsTracking, Ref, State, V, Value
+
+if TYPE_CHECKING:
+    from .ahead import Done
 
 __all__ = ["check", "Module", "Report", "Failure"]
 MAX_PATHS = 1000
@@ -71,6 +75,8 @@ class Run(Expressions):
         super().__init__(f, report, timeout, dry)
         self.paths = 0
         self.calls: set[Function] = set()
+        # Those that are given to other functions, which take for granted that they always give an answer.
+        self.passed: set[Function] = set()
         self.loops_end = True
         self.exits: list[Exit] = []
         # The `try` statements around the code being run, and the errors being handled.
@@ -125,6 +131,7 @@ class Run(Expressions):
 
     def run(self) -> None:
         f = self.f
+        self.compares |= any(map(var_as_key, [*f.params.values(), f.ret]))
         st = State({}, [])
         for name, t in f.params.items():
             e = self.fresh(name, t, st)
@@ -255,7 +262,8 @@ class Run(Expressions):
             case ast.Assign(targets=[target]):
                 self.assign(target, s.value, st)
             case ast.AnnAssign(target=ast.Name(id=name)):
-                t = self.m.type(s.annotation, s)
+                t = self.m.type(s.annotation, s, self.f.names)
+                self.compares |= var_as_key(t)
                 if self.declared.setdefault(name, t) != t:
                     raise Unsupported(s, f"`{name}` is given two types")
                 if s.value is not None:
@@ -753,7 +761,7 @@ class Run(Expressions):
     # ---- calls ----
 
     def apply(self, name: str, g: Function, e: ast.Call, st: State) -> Value:
-        lending = self.lending is e
+        lending, original = self.lending is e, g
         views = self.views
         a = g.node.args
         order = [p.arg for p in [*a.posonlyargs, *a.args, *a.kwonlyargs]]
@@ -764,9 +772,20 @@ class Run(Expressions):
             if n not in given and n not in defaults:
                 raise Unsupported(e, f"{name} also needs {n}")
         values: dict[str, Value] = {}
+        known: Known = {}
         for n, x in given.items():
-            v = self.ev(x, st, g.params[n])
+            if (t := g.params[n]).kind == "call":
+                continue
+            want = swap(t, known)
+            v = self.ev(x, st, None if has_var(t) and set(self.variables(t)) - set(known) else want)
+            learn(t, v.t, known)
             values[n] = self.named(v, x, st) if n in g.modifies else v
+        # A function looks at the variables it uses only when it is called.
+        for n, x in given.items():
+            if (t := g.params[n]).kind == "call":
+                values[n] = self.function(x, t, known, name, g, st)
+        if g.names:
+            g = self.instance(name, g, known, e)
         args: dict[str, Value] = {}
         # Which list an argument is, where only its value is passed on.
         came_from: dict[str, int] = {}
@@ -793,8 +812,8 @@ class Run(Expressions):
                 raise Unsupported(e, f"{name} changes {n}, so the same one cannot also be given as another argument")
             if any(m != n and isinstance(w, V) and w.inner and came_from.get(m, v.id) == v.id for m, w in args.items()):
                 raise Unsupported(e, f"{name} changes {n}, and another argument may hold it too; pass a copy")
-        if not g.home.library:
-            self.calls.add(g)
+        if not original.home.library:
+            self.calls.add(original)
         env, old = st.env, st.old
         st.env, st.old = args, None
         try:
@@ -804,7 +823,7 @@ class Run(Expressions):
                         claim = self.contract(x, st)
                     self.prove("requires", f"{ast.unparse(x)}, needed by {name}", e, claim, st)
                 # First of all, since a call that ends in an error has to get there too.
-                if g is self.f and g.decreases:
+                if original is self.f and g.decreases:
                     with self.silently():
                         now = self.measure(g.decreases, st)
                     assert self.start is not None
@@ -851,7 +870,7 @@ class Run(Expressions):
                         st.facts.append(self.promise(p, r, args, st))
         finally:
             st.env, st.old = env, old
-        if changeable(g.ret) and not makes_new(g):
+        if changeable(g.ret) and not makes_new(original):
             if self.tracking and not lending:
                 raise Unsupported(e, f"what {name} returns may be one of its arguments, or something in them, which could change; return a copy from it")
             if lending:
@@ -861,19 +880,157 @@ class Run(Expressions):
         return r
 
 
+    def variables(self, t: Type) -> list[Type]:
+        return [t] if t.kind == "var" else [v for a in t.args for v in self.variables(a)]
+
+    def instance(self, name: str, g: Function, known: Known, e: ast.Call) -> Function:
+        """A generic function for the types it is used with here. It is proved once, for values that nothing is known about."""
+        for n, v in g.names.items():
+            t = known.get(v)
+            if t is None:
+                raise Unsupported(e, f"what `{n}` is for this call of {name} is not clear from its arguments")
+            if changeable(t) or t == NONE or t.kind in ("optional", "call"):
+                raise Unsupported(e, f"`{n}` of {name} would be {t} here, but only types of values that cannot change and are not None are supported")
+            if (has_float(t) or has_var(t)) and compares(g):
+                if has_float(t):
+                    raise Unsupported(e, f"{name} compares values of type `{n}`, which would be {t} here, and nan is not equal to itself")
+                self.compares = True
+        for t in [*g.params.values(), g.ret]:
+            self.keys(swap(t, known), name, e)
+        return replace(g, params={n: swap(t, known) for n, t in g.params.items()}, ret=swap(g.ret, known))
+
+    def keys(self, t: Type, name: str, e: ast.Call) -> None:
+        if t.kind in ("dict", "set") and t.args[0] not in KEYS and t.args[0].kind != "var":
+            raise Unsupported(e, f"{name} would have a {t} here, which is not supported")
+        for a in t.args:
+            self.keys(a, name, e)
+
+    def function(self, x: ast.expr, want: Type, known: Known, name: str, g: Function, st: State) -> Value:
+        """A function as an argument. It must work for every value, since it is not known which ones it will get."""
+        *takes, gives = want.args
+        if isinstance(x, ast.Name) and x.id in st.env and (v := st.env[x.id]).t.kind == "call":
+            if len(v.t.args) == len(want.args):
+                for a, b in zip(want.args, v.t.args):
+                    learn(a, b, known)
+            if v.t != Type("call", tuple(swap(t, known) for t in want.args)):
+                raise Unsupported(x, f"expected {want}, found {v.t}: {ast.unparse(x)}")
+            return v
+        own = dotted(x) if isinstance(x, (ast.Name, ast.Attribute)) else None
+        if own and own.split(".")[0] not in self.local | st.env.keys():
+            if own in self.m.functions:
+                return self.by_name(self.m.functions[own], x, want, known, st)
+            if own in ("len", "abs", "str", "min", "max"):
+                self.builtin(x, own, st)
+                names = [f"x{i + 1}" for i in range(len(takes))]
+                call = ast.Call(ast.Name(own, ast.Load()), [ast.Name(n, ast.Load()) for n in names], [])
+                x = ast.copy_location(ast.Lambda(ast.arguments([], [ast.arg(n) for n in names], None, [], [], None, []), call), x)
+                for n in ast.walk(x):
+                    ast.copy_location(n, x)
+        if not isinstance(x, ast.Lambda):
+            raise Unsupported(x, f"{name} needs a function here: a lambda, or the name of a function with a contract: {ast.unparse(x)}")
+        a = x.args
+        if a.vararg or a.kwarg or a.kwonlyargs or a.posonlyargs or a.defaults or len(a.args) != len(takes):
+            raise Unsupported(x, f"this lambda must take {len(takes)} value{'s' if len(takes) > 1 else ''}: {ast.unparse(x)}")
+        ts = [swap(t, known) for t in takes]
+        if any(set(self.variables(t)) - set(known) for t in takes):
+            raise Unsupported(x, f"what this lambda takes is not clear from the other arguments: {ast.unparse(x)}")
+        inside = {p.arg for p in a.args}
+        if g.modifies:
+            for n in ast.walk(x.body):
+                if isinstance(n, ast.Name) and n.id not in inside and n.id in st.env and changeable(st.env[n.id].t):
+                    raise Unsupported(x, f"{name} changes something, and this lambda uses `{n.id}`, which can change")
+        end, xs = st.fork(), [z3.Const(self.names(p.arg), sort(t)) for p, t in zip(a.args, ts)]
+        end.env |= {p.arg: V(t, v) for p, t, v in zip(a.args, ts, xs)}
+        end.old = None
+        # Like in all(...), nothing can be called or changed, and it must not fail, even inside `try`.
+        self.pure += 1
+        try:
+            to = swap(gives, known)
+            v = self.ev(x.body, end, None if set(self.variables(gives)) - set(known) else to)
+            learn(gives, v.t, known)
+            to = swap(gives, known)
+            answer = self.plain(x.body, to, end) if v.t != to else self.look(v, end)
+        finally:
+            self.pure -= 1
+        if changeable(to) or to == NONE:
+            raise Unsupported(x, f"this lambda gives back a {to}, which is not supported: {ast.unparse(x)}")
+        return V(Type("call", (*ts, to)), z3.Lambda(xs, answer))
+
+    def by_name(self, k: Function, x: ast.expr, want: Type, known: Known, st: State) -> Value:
+        *takes, gives = want.args
+        what, a = ast.unparse(x), k.node.args
+        if k.names or a.kwonlyargs or len(k.params) != len(takes) or any(t.kind == "call" or changeable(t) for t in [*k.params.values(), k.ret]) or k.ret == NONE:
+            raise Unsupported(x, f"`{what}` cannot be given as {want}: it must take {len(takes)} value{'s' if len(takes) > 1 else ''}, and neither they nor its result can be None or something that can change")
+        for t, own in zip(want.args, [*k.params.values(), k.ret]):
+            learn(t, own, known)
+        t = Type("call", (*k.params.values(), k.ret))
+        if t != Type("call", tuple(swap(w, known) for w in want.args)):
+            raise Unsupported(x, f"expected {Type('call', tuple(swap(w, known) for w in want.args))}, found {t}: {what}")
+        if not k.home.library:
+            self.passed.add(k)
+        f = z3.Const(self.names(k.node.name), sort(t))
+        xs = [z3.Const(self.names(n), sort(p)) for n, p in k.params.items()]
+        given: dict[str, Value] = {n: V(p, v) for (n, p), v in zip(k.params.items(), xs)}
+        end = st.fork()
+        end.env, end.old = given, None
+        start = len(end.facts)
+        self.pure += 1
+        try:
+            with self.reading(k):
+                for r in k.requires:
+                    with self.silently():
+                        claim = self.contract(r, end)
+                    self.prove("requires", f"{ast.unparse(r)}, needed by {what} for every value it could get", x, claim, end)
+                for error, r in k.raises:
+                    with self.silently():
+                        when = self.contract(r, end)
+                    self.prove("raises", f"{what} does not raise {error} for any value it could get: {ast.unparse(r)}", x, z3.Not(when), end)
+                end.old = dict(end.heap)
+                answer = z3.Select(f, *xs)
+                with self.silently():
+                    for p in k.ensures:
+                        end.facts.append(self.promise(p, V(k.ret, answer), given, end))
+        finally:
+            self.pure -= 1
+        if new := end.facts[start:]:
+            st.facts.append(z3.ForAll(xs, z3.And(*new), patterns=[answer]))
+        st.abstract = True
+        return V(t, f)
+
+
+def reach(g: Function) -> set[Function]:
+    """The functions that this one can depend on, in any file."""
+    found, todo = {g}, [g]
+    while todo:
+        f = todo.pop()
+        more = {h for n in ast.walk(f.node) if isinstance(n, (ast.Name, ast.Attribute)) and (h := f.home.functions.get(dotted(n) or ""))} - found
+        found |= more
+        todo += more
+    return found
+
+
+def compares(g: Function) -> bool:
+    """Whether a generic function looks at which of the values it knows nothing about are equal."""
+    known = g.home.project.compares
+    if g not in known:
+        some = [f for f in reach(g) if f.names and f not in known]
+        known |= dict.fromkeys(some, False)
+        changed = True
+        while changed:
+            changed = False
+            for f in some:
+                if not known[f] and ((r := Run(f, Report(f.node.name, 0), 1000, dry=True).go()).compares or r.report.status == "unsupported"):
+                    known[f] = changed = True
+    return known[g]
+
+
 def makes_new(g: Function) -> bool:
     """Whether what a function returns is always made by it, so that nobody else has it."""
     if not changeable(g.ret):
         return True
     known = g.home.project.makes_new
     if g not in known:
-        # Those it can depend on, in any file.
-        found, todo = {g}, [g]
-        while todo:
-            f = todo.pop()
-            more = {h for n in ast.walk(f.node) if isinstance(n, (ast.Name, ast.Attribute)) and (h := f.home.functions.get(dotted(n) or ""))} - found
-            found |= more
-            todo += more
+        found = reach(g)
         # Take it for granted at first, so that recursion works, and give up on those that turn out not to.
         unsure = [f for f in found if changeable(f.ret) and f not in f.home.project.makes_new]
         for f in unsure:
@@ -911,25 +1068,36 @@ def prove(m: Module, timeout: int, only: set[str] | None = None) -> list[Report]
         if f not in runs:
             runs[f] = Run(f, report(f), timeout).go()
         if only is None:
-            todo += sorted(runs[f].calls, key=lambda g: (str(g.home.path), g.node.lineno))
+            todo += sorted(runs[f].calls | runs[f].passed, key=lambda g: (str(g.home.path), g.node.lineno))
     if only is not None:
         return [r for n, r in m.reports.items() if n in only]
     # A proof that used another function's promise counts only if that promise is proved.
     proved = {f for f in needed if report(f).status == "verified"}
     trusted = set(proved)
-    while weak := {f for f in trusted if not runs[f].calls <= trusted}:
+    # One that is given to another function must always end, since its promise is relied on for values it is never called with.
+    while weak := {f for f in trusted if not runs[f].calls <= trusted or not runs[f].passed <= endings(trusted, runs)}:
         trusted -= weak
-    # Start with functions that end by themselves, then add those that only call such functions.
-    ending: set[Function] = set()
-    while more := {f for f in trusted - ending if runs[f].loops_end and all(c in ending or (c is f and f.decreases is not None) for c in runs[f].calls)}:
-        ending |= more
+    ending = endings(trusted, runs)
     for f in ending:
         report(f).terminates = True
     for f in proved - trusted:
-        weak_ones = sorted(c.node.name + ("" if c.home is f.home or not c.home.path else f" in {c.home.path.name}") for c in runs[f].calls - trusted)
+        def listed(some: set[Function], home: Module = f.home) -> str:
+            return ", ".join(sorted(c.node.name + ("" if c.home is home or not c.home.path else f" in {c.home.path.name}") for c in some))
+
         report(f).status = "conditional"
-        report(f).message = "it relies on " + ", ".join(weak_ones) + ", which is not proved"
+        if endless := (runs[f].passed & proved) - ending:
+            report(f).message = f"it gives {listed(endless)} to another function, which is not proved to always end"
+        else:
+            report(f).message = f"it relies on {listed((runs[f].calls | runs[f].passed) - trusted)}, which is not proved"
     return sorted([*m.reports.values(), *m.misplaced], key=lambda r: r.line)
+
+
+def endings(trusted: set[Function], runs: Mapping[Function, Run | Done]) -> set[Function]:
+    """Those that end by themselves, and then those that only use such functions."""
+    ending: set[Function] = set()
+    while more := {f for f in trusted - ending if runs[f].loops_end and runs[f].passed <= ending and all(c in ending or (c is f and f.decreases is not None) for c in runs[f].calls)}:
+        ending |= more
+    return ending
 
 
 def report(f: Function) -> Report:

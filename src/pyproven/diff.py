@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .module import Function, Module, Report, dotted
 from .project import Files, load
-from .verify import check, makes_new, prove
+from .verify import check, compares, makes_new, prove
 
 NAMES = {"requires", "ensures", "modifies", "raises", "old"}
 WORDS = {"requires": "it now needs more from its callers", "raises": "it may now raise an error where it did not", "ensures": "it no longer promises this", "assert": "it no longer raises this"}
@@ -130,6 +130,8 @@ def changes(old: Module, new: Module, now: bytes, timeout: int) -> list[Change]:
             c.findings.append(Finding("weaker", "it is no longer proved that it always ends"))
         if makes_new(f) and not makes_new(g):
             c.findings.append(Finding("weaker", "what it returns may now be one of its arguments, or be shared with one"))
+        if f.names and g.names and compares(g) and not compares(f):
+            c.findings.append(Finding("weaker", "it now compares values of any type, so it cannot be used with floats any more"))
         c.findings += [Finding("weaker", f"it may now change `{x}`") for x in g.modifies if x not in f.modifies and x in f.params]
         used = {r for r in {**old.records, **new.records} if old.records.get(r) != new.records.get(r) or old.defaults.get(r, {}).keys() != new.defaults.get(r, {}).keys() or any(ast.dump(v) != ast.dump(new.defaults[r][k]) for k, v in old.defaults.get(r, {}).items())}
         mentioned = {dotted(n) for n in ast.walk(f.node) if isinstance(n, (ast.Name, ast.Attribute))}

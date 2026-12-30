@@ -70,6 +70,7 @@ class Project:
         self.altering: list[Module] = []
         # Filled in by the verifier.
         self.makes_new: dict[Function, bool] = {}
+        self.compares: dict[Function, bool] = {}
         self.runs: dict[Function, Run | Done] = {}
         # Which file imports from which, and the folder that the import started from if it was not a relative one.
         self.edges: list[tuple[Module, Module, Path | None]] = []

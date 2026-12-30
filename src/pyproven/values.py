@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 import z3
 
 from .module import Failure, Function, Module, Report, Unsupported
-from .types import FLOAT, INT, NONE, Names, Type, changeable, choose, equal, facts, fresh, is_nothing, nothing, payload, show, some
+from .types import FLOAT, INT, NONE, Names, Type, changeable, choose, equal, facts, fresh, has_var, is_nothing, nothing, payload, show, some
 
 Heap = dict[int, z3.ExprRef]
 
@@ -125,6 +125,8 @@ class Values:
         self.going: list[int] = []
         # Whether every result is a list, dict or set that nothing else has.
         self.new = True
+        # Whether this looks at which values of an unknown type are equal.
+        self.compares = False
         self.result: tuple[Type, z3.ExprRef] | None = None
 
     def fresh(self, name: str, t: Type, st: State) -> z3.ExprRef:
@@ -228,6 +230,7 @@ class Values:
 
     def equal(self, a: Value, b: Value, at: ast.AST, st: State) -> z3.BoolRef:
         a, b = self.same(a, b, at, st)
+        self.compares |= has_var(a.t)
         return equal(a.t, self.look(a, st), self.look(b, st), self.names)
 
     # ---- goals ----

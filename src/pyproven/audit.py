@@ -153,6 +153,7 @@ def audited(m: Module, timeout: int) -> list[Audit]:
         for line, text, change, do, undo in body_changes(f):
             do()
             m.project.makes_new.clear()
+            m.project.compares.clear()
             try:
                 report = Report(name, 0)
                 Run(f, report, min(timeout, 2000)).go()
@@ -164,6 +165,7 @@ def audited(m: Module, timeout: int) -> list[Audit]:
             finally:
                 undo()
                 m.project.makes_new.clear()
+                m.project.compares.clear()
             if answer == "no":
                 r.harmless += 1
             else:
