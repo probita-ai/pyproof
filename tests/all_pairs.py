@@ -53,7 +53,7 @@ ROWS = ["g", "list(g)", "g.copy()", "g[0:]", "(g + g)", "g[:1]"]
 ROW = ["g[0]", "g[-1]", "list(g)[0]", "g[0:][0]", "(g + g)[0]", "list(g[0])", "g[0][0:]", "h[0].xs", "list(h)[0].xs", "h[0:][0].xs", "a.xs", "list(a.xs)"]
 OBJECT = ["h[0]", "h[-1]", "a", "list(h)[0]", "h[0:][0]"]
 WHOLE = ["h", "list(h)", "h[0:]", "h.copy()"]
-CHANGE = ["g[0].pop()", "g[-1].pop()", "len(g.pop())", "shrink(g)", "fresh_row(g)", "h[0].xs.pop()", "h[0].add(1)", "h[0].both(h[0].add(1))", "h.pop().n", "reach(h, 0)", "a.add(1)", "a.xs.pop()", "h[0].beside(h)", "push(a.xs, 1)", "a.logged(1)[0]", "h[0].logged(1)[0]", "a.beside(h)"]
+CHANGE = ["a.again()", "h[0].again()", "g[0].pop()", "g[-1].pop()", "len(g.pop())", "shrink(g)", "fresh_row(g)", "h[0].xs.pop()", "h[0].add(1)", "h[0].both(h[0].add(1))", "h.pop().n", "reach(h, 0)", "a.add(1)", "a.xs.pop()", "h[0].beside(h)", "push(a.xs, 1)", "a.logged(1)[0]", "h[0].logged(1)[0]", "a.beside(h)"]
 USE = {
     "rows": ["size({x}, ) + {c} * 0", "len({x}[{c} * 0])", "(1 if {x} == [[{c}]] else 0)", "(1 if [[{c}], [2, 3]] == {x} else 0)", "len(({x} + [[{c}]])[0])", "{x}[{c} * 0][0]", "both_of({x}[0], {c})"],
     "row": ["len({x}) + {c}", "{c} + len({x})", "both_of({x}, {c})", "len({x} + [{c}])", "{x}[0] + {c}", "{x}[{c} * 0]", "(1 if {x} == [{c}] else 0)", "(1 if {c} in {x} else 0)", "len({x} if {c} > 90 else [1])"],
@@ -63,7 +63,7 @@ USE = {
 # The same over a few lines.
 LINES = {
     "rows": ["w = {x}\n    n = {c}\n    n = n + size(w)", "w = {x}\n    w[0].append(9)\n    n = {c}", "n = 0\n    for w in {x}:\n        n = {c}\n        n = len(w)", "g[{c} * 0] = [9]\n    n = size({x})", "g[{c} * 0].append(9)\n    n = size({x})", "g[{c} * 0] += [9, 9]\n    n = 0"],
-    "row": ["w = {x}\n    n = {c}\n    n = n + len(w)", "w = {x}\n    w.append(9)\n    n = {c}", "n = 0\n    for i, w in enumerate({x}):\n        n = {c}\n        n = i", "g[0] = {x}\n    n = {c}", "a.xs = {x}\n    n = {c}", "g.append({x})\n    n = {c}", "g[0][{c} * 0] = len({x})\n    n = 0", "n, m = len({x}), {c}\n    n = n + m", "n = 0\n    g[0], n = {x}, {c}"],
+    "row": ["w = {x}\n    n = {c}\n    n = n + len(w)", "w = {x}\n    w.append(9)\n    n = {c}", "n = 0\n    for i, w in enumerate({x}):\n        n = {c}\n        n = i", "g[0] = {x}\n    n = {c}", "a.xs = {x}\n    n = {c}", "g.append({x})\n    n = {c}", "{x}[{c} * 0] = 9\n    n = 0", "{x}.append({c})\n    n = 0", "{x} += [{c}]\n    n = 0", "g[0][{c} * 0] = len({x})\n    n = 0", "n, m = len({x}), {c}\n    n = n + m", "n = 0\n    g[0], n = {x}, {c}"],
     "object": ["w = {x}\n    n = {c}\n    n = n + w.n", "w = {x}\n    w.n = 9\n    n = {c}", "h.append({x})\n    n = {c}", "h[0] = {x}\n    n = {c}", "{x}.n = {c}\n    n = 0", "{x}.n += {c}\n    n = 0", "{x}.n, n = {c}, {x}.n", "w = Q({c}, {x}.xs)\n    n = len(w.xs)\n    w.xs.append(1)", "{x}.note({c})\n    n = {x}.n"],
     "whole": ["w = {x}\n    n = {c}\n    n = n + number(w)", "w = {x}\n    w[0].n = 9\n    n = {c}", "n = 0\n    for q in {x}:\n        n = {c}\n        n = q.n", "h[{c} * 0].n = 9\n    n = number({x})", "h[{c} * 0].note(9)\n    n = number({x})", "h[{c} * 0].xs.append(9)\n    n = 0", "n = 0\n    try:\n        n = {x}[0].grab() + {c}\n    except ValueError:\n        n = number({x})", "try:\n        n = {c}\n        n = {x}[-1].grab()\n    except ValueError:\n        n = 7\n    finally:\n        h[0].n += 1"],
 }
@@ -87,7 +87,16 @@ def programs() -> list[str]:
         for x, c in itertools.product(looks, CHANGE):
             out += ["n = " + u.replace("({x}, )", "({x})").replace("{x}", x).replace("{c}", c) for u in USE[kind]]
             out += [u.replace("{x}", x).replace("{c}", c) for u in LINES[kind]]
-    return list(dict.fromkeys(out))
+    return [body for body in dict.fromkeys(out) if valid(body)]
+
+
+def valid(body: str) -> bool:
+    """Some ways to look at a thing cannot be assigned to: `list(g[0]) += [1]` is not Python."""
+    try:
+        compile(f"def f():\n    {body}\n", "body", "exec")
+    except SyntaxError:
+        return False
+    return True
 
 
 def main() -> int:

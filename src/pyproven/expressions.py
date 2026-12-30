@@ -290,7 +290,7 @@ class Expressions(Values):
         before = self.look(root, st)
         was = self.inside(before, steps)
         inner = self.keep(t, was, st)
-        self.part_of[inner.id] = root.id
+        self.part_of[inner.id], self.part_in[inner.id] = root.id, self.field(steps)
         yield inner
         new = st.heap.pop(inner.id)
         if not self.look(root, st).eq(before):

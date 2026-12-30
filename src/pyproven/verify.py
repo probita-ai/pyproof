@@ -558,17 +558,28 @@ class Run(Expressions):
         else:
             self.put(self.ev(target.value, st), target, v, at, st)
 
+    def replaced(self, c: Ref, field: int | None, t: Type) -> None:
+        """Another list or object is put in here. It may be equal to the one before, but it is not the same one, which
+        matters to callers that are about to change that."""
+        i = c.id
+        while i in self.part_of:
+            i, field = self.part_of[i], self.part_in[i]
+        if changeable(t) and field is not None:
+            self.touched |= {(n, field) for n in self.f.modifies if isinstance(w := self.entry[n], Ref) and w.id == i}
+
     def put(self, c: Value, target: ast.Subscript | ast.Attribute, v: Value, at: ast.AST, st: State) -> None:
         if isinstance(target, ast.Attribute):
             if not isinstance(c, Ref) or c.t.kind != "object" or target.attr not in c.t.fields:
                 raise Unsupported(target, f"this cannot be changed here: {ast.unparse(target)}")
             i = c.t.fields.index(target.attr)
             new = self.placed(self.fit(v, c.t.args[i], at, st), at, st)
+            self.replaced(c, i, c.t.args[i])
             self.write(c, self.rebuilt(self.look(c, st), [(c.t, i)], new.e), target, st)
             return
         if not isinstance(c, Ref) or c.t.kind not in ("list", "dict") or isinstance(target.slice, ast.Slice):
             raise Unsupported(target, f"this cannot be changed here: {ast.unparse(target)}")
         x = self.placed(self.fit(v, c.t.args[-1], at, st), at, st)
+        self.replaced(c, None, c.t.args[-1])
         if c.t.kind == "dict":
             k = self.plain(target.slice, c.t.args[0], st)
             self.write(c, self.with_key(c.t, self.look(c, st), k, x.e), target, st)

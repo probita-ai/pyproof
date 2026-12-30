@@ -114,6 +114,9 @@ class Writer:
         """Looks at something and changes it, or what it is in, in one statement."""
         r, q = self.r, self.r.choice(self.objects)
         xs = r.choice(self.lists())
+        if r.random() < 0.15:
+            q = r.choice(self.objects)
+            return f"{q}.xs{r.choice([f'[{q}.again()] = 9', f'.append({q}.again())', f'[0] += {q}.again()', f' += [{q}.again()]'])}"
         change = f"{xs}.pop()" if r.random() < 0.4 else r.choice([f"{q}.add(1)", f"{xs}.pop()", f"push({xs}, n)", *([f"h[0].beside(h)", "h[-1].beside(h)"] if "h" in self.params else []), *(["kh[0].beside(kh)"] if "kh" in self.local else []), *(["reach(h, 3)", "h.pop().n"] if "h" in self.params else []), *(["len(g.pop())", "g[0].pop()"] if "g" in self.params else [])])
         whole = r.choice([x for x in ("g", "kg") if x in self.params or x in self.local] or [""])
         if whole and r.random() < 0.4:
@@ -174,6 +177,12 @@ PART = '''
         ensures(lambda r: r == [k] and self.n == old(self.n) and len(self.xs) == len(old(self.xs)) + 1 and self.xs[-1] == k and all(self.xs[i] == old(self.xs)[i] for i in range(len(self.xs) - 1)))
         self.xs.append(k)
         return [k]
+
+    def again(self) -> int:
+        modifies(self)
+        ensures(lambda r: r == 0 and self.n == old(self.n) and self.xs == old(self.xs))
+        self.xs = list(self.xs)
+        return 0
 
     def beside(self, h: "list[Q]") -> int:
         modifies(self)

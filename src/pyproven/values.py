@@ -124,6 +124,8 @@ class Values:
         # What the loops around this go through, with the field if it is a part of an object. -1 if it is not known what it is.
         # While a part of something is being changed under a name of its own: what it is a part of.
         self.part_of: dict[int, int] = {}
+        # And in which of its fields.
+        self.part_in: dict[int, int | None] = {}
         self.going: list[tuple[int, int | None]] = []
         # The fields of parameters that this changes, by the name of the parameter and their place.
         self.touched: set[tuple[str, int]] = set()

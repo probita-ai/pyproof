@@ -456,3 +456,64 @@ def test_gathered_lists_that_are_shared() -> None:
     source = f"import asyncio\n{RELATIVES}\n\nasync def f() -> int:\n    ensures(lambda r: r == 0)\n    x = await nested()\n    x[0][0].append(1)\n    return len(x[0][1])\n".replace("modifies, old, requires", "modifies, old, raises, requires")
     got = {r.name: r.status for r in check(source, 5000)}
     assert got["nested"] == got["passes_on"] == got["reset"] == "verified" and got["f"] == "unsupported"
+
+
+@pytest.mark.parametrize("body", [
+    "s = S({})\n    s.d[refresh(s)] = 5\n    return 0 in s.d",
+    "s = S({}, [1])\n    s.xs[s.again()] = 5\n    return s.xs[0] == 5",
+    "s = S({}, [])\n    s.xs.append(s.again())\n    return len(s.xs) == 1",
+    "s = S({}, [], [[1]])\n    s.rows[0].append(s.row_again())\n    return len(s.rows[0]) == 2",
+    "t = T(S({}))\n    t.s.xs.append(t.through())\n    return len(t.s.xs) == 1",
+])
+def test_an_equal_list_is_not_the_same_one(body: str) -> None:
+    source = f'''
+from dataclasses import dataclass, field
+from pyproven import ensures, modifies, requires
+
+
+@dataclass
+class S:
+    d: dict[int, int]
+    xs: list[int] = field(default_factory=list)
+    rows: list[list[int]] = field(default_factory=list)
+
+    def again(self) -> int:
+        modifies(self)
+        ensures(lambda r: r == 0)
+        self.xs = list(self.xs)
+        return 0
+
+    def row_again(self) -> int:
+        modifies(self)
+        requires(len(self.rows) > 0)
+        ensures(lambda r: r == 0)
+        self.rows[0] = list(self.rows[0])
+        return 0
+
+
+@dataclass
+class T:
+    s: S
+
+    def through(self) -> int:
+        modifies(self)
+        ensures(lambda r: r == 0)
+        return self.s.again()
+
+
+def refresh(s: S) -> int:
+    modifies(s)
+    ensures(lambda r: r == 0)
+    s.d = dict(s.d)
+    return 0
+
+
+def f() -> bool:
+    ensures(lambda r: r)
+    {body}
+'''
+    space: dict[str, object] = {"__name__": "x"}
+    exec(source, space)
+    assert space["f"]() is False, body  # type: ignore[operator]
+    got = {r.name: r.status for r in check(source, 5000)}
+    assert got.pop("f") != "verified" and set(got.values()) == {"verified"}, got
