@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import ast
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 import z3
 
 from .module import Failure, Function, Module, Report, Unsupported
-from .types import FLOAT, INT, NONE, Names, Type, changeable, choose, equal, facts, fresh, is_nothing, nothing, payload, show, some
+from .types import CHANGING, FLOAT, INT, NONE, Names, Type, changeable, choose, equal, facts, fresh, has_var, is_nothing, nothing, payload, show, some
 
 Heap = dict[int, z3.ExprRef]
 
@@ -58,14 +58,15 @@ class State:
 
 @dataclass
 class Frame:
-    """A `try` whose body is being run."""
+    """A `try` whose body is being run. One with `finally` has another one around it for that."""
 
     # The errors that each handler takes.
     handlers: list[list[str]]
     # How many errors were being handled when it began.
     depth: int
-    # The handler, the error, and how things were when it was raised.
-    found: list[tuple[int, str, State]] = field(default_factory=list)
+    # The handler, the error, and how things were when it was raised. For `finally`, what happens after it instead of the handler.
+    found: list[tuple[int | Callable[[State], None], str, State]] = field(default_factory=list)
+    final: bool = False
 
 
 class NeedsTracking(Exception):
@@ -118,8 +119,24 @@ class Values:
         self.returned: list[int] = []
         # The same, with what was in them when they were put into the result.
         self.packed: list[tuple[int, z3.ExprRef]] = []
+        # How many lists inside others the current statement has looked at and may still be holding.
+        self.views = 0
+        # While a part of something is being changed under a name of its own: what it is a part of.
+        self.part_of: dict[int, int] = {}
+        # And in which of its fields.
+        self.part_in: dict[int, int | None] = {}
+        # Those in which another list or object was put, even if it is equal to the one before.
+        self.swapped: set[int] = set()
+        # What the loops around this go through, with the field if it is a part of an object. -1 if it is not known what it is.
+        self.going: list[tuple[int, int | None]] = []
+        # The fields of parameters that this changes, by the name of the parameter and their place.
+        self.touched: set[tuple[str, int]] = set()
         # Whether every result is a list, dict or set that nothing else has.
         self.new = True
+        # Whether this looks at which values of an unknown type are equal.
+        self.compares = False
+        # The calls of async functions that were waited for.
+        self.found_waiting: set[ast.expr] = set()
         self.result: tuple[Type, z3.ExprRef] | None = None
 
     def fresh(self, name: str, t: Type, st: State) -> z3.ExprRef:
@@ -148,8 +165,8 @@ class Values:
         if isinstance(v, Ref) or not changeable(v.t):
             return V(v.t, v.e) if isinstance(v, V) else v
         if v.inner and self.tracking:
-            raise Unsupported(at, f"this also belongs to something else, where changes would go unseen; make a copy, such as list(...): {ast.unparse(at)}")
-        return self.keep(v.t, v.e, st, v.inner) if v.t.kind in ("list", "dict", "set") else v
+            raise Unsupported(at, f"this also belongs to something else, where changes would go unseen; make a copy{self.copy_of(v, at)}: {ast.unparse(at)}")
+        return self.keep(v.t, v.e, st, v.inner) if v.t.kind in CHANGING else v
 
     def placed(self, v: Value, at: ast.AST, st: State) -> V:
         """A value about to be put inside another one."""
@@ -160,13 +177,24 @@ class Values:
                 self.packed.append((v.id, self.look(v, st)))
             else:
                 self.new = False
+                # It is not known which of them this is a part of.
+                self.packed += st.heap.items()
         if changeable(v.t) and shared and self.tracking and not self.pure and not self.returning:
-            raise Unsupported(at, f"this could still be changed from outside; put a copy in, such as list(...): {ast.unparse(at)}")
+            raise Unsupported(at, f"this could still be changed from outside; put a copy in{self.copy_of(v, at)}: {ast.unparse(at)}")
         return V(v.t, self.look(v, st), changeable(v.t) and shared)
 
+    def copy_of(self, v: Value, at: ast.AST) -> str:
+        """How to copy this with everything in it, if that is short."""
+        t, x = v.t, ast.unparse(at)
+        if t.kind in ("list", "dict", "set") and not any(map(changeable, t.args)):
+            return f", such as {t.kind}({x})"
+        if t.kind == "list" and (inner := t.args[0]).kind in ("list", "dict", "set") and not any(map(changeable, inner.args)):
+            return f" with new {inner.kind}s in it, such as [{inner.kind}(x) for x in {x}]"
+        return ", also of what is in it"
+
     def lent(self, *vs: Value) -> bool:
-        """Whether a copy of these still holds lists that something else has too."""
-        return any(changeable(v.t.args[0]) and (v.inner if isinstance(v, V) else v.id in self.foreign) for v in vs if v.t.kind == "list") or any(changeable(v.t.args[1]) and (v.inner if isinstance(v, V) else v.id in self.foreign) for v in vs if v.t.kind == "dict")
+        """Whether a copy of these holds lists that something else has too. A copy of a list with a name always does."""
+        return any(changeable(v.t.args[-1]) and (isinstance(v, Ref) or v.inner) for v in vs if v.t.kind in ("list", "dict"))
 
     # ---- types ----
 
@@ -221,6 +249,7 @@ class Values:
 
     def equal(self, a: Value, b: Value, at: ast.AST, st: State) -> z3.BoolRef:
         a, b = self.same(a, b, at, st)
+        self.compares |= has_var(a.t)
         return equal(a.t, self.look(a, st), self.look(b, st), self.names)
 
     # ---- goals ----

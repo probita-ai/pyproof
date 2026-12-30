@@ -32,7 +32,7 @@ $ pyproven check examples
 | `ensures(lambda r: p)` | Top of a function | `p` holds for the result `r`. Parameters mean the values passed in. Use `lambda:` if nothing is returned |
 | `invariant(p)` | Top of a loop | `p` holds each time the loop decides whether to go on |
 | `decreases(n)` | Top of a `while` loop or a recursive function | `n` gets smaller each time and is not negative, so it ends |
-| `modifies(xs, ...)` | Top of a function | It changes these lists, dicts or sets, and no others that it was given |
+| `modifies(xs, ...)` | Top of a function | It changes these lists, dicts, sets or objects, and no others that it was given |
 | `raises(ValueError, p)` | Top of a function | It raises this error exactly when `p` holds at the start |
 | `old(x)` | In `ensures` and `invariant` | `x` as it was when the function was called |
 | `assert p` | Anywhere | Proved, not only tested |
@@ -53,12 +53,20 @@ In a `for i in range(a, b)` loop, an invariant is also checked with `i == b`, wh
 
 The contracts do nothing when your program runs, but Python still works out what is passed to them, except inside `ensures(lambda ...)`. An `all(...)` there costs time.
 
+Callers that are not checked can still break a `requires`. To catch those, turn on a check when the program starts, or set the environment variable `PYPROVEN_CHECK_REQUIRES=1`. A call that breaks one then raises a `ContractError`:
+
+```python
+from pyproven.runtime import check_requires
+
+check_requires()
+```
+
 ## What it checks
 
 - Every promise, for every path
 - Every index is in the list or text, and every key is in the dict. Negative indexes count from the end, as in Python
 - Nothing that may be `None` is used as if it were not
-- A list, dict or set changes only if the contract says so, also when it has two names
+- A list, dict, set or object changes only if the contract says so, also when it has two names
 - Errors are raised exactly when `raises` says so. A caller either never causes one, handles it, or says that it raises it too
 - Nothing is divided by zero. `//` and `%` round down, as in Python
 - `requires` can be met by some input, and `ensures` says something
@@ -75,13 +83,22 @@ A result is `verified`, `not proved`, `unsupported`, or `conditional` if it reli
 | `pyproven diff src --base main` | Fails if a contract asks for more or promises less than at a git revision. The solver compares them, so other wording is fine |
 | `pyproven audit src` | Makes small changes to each body, such as `<` to `<=`, and shows which ones the contract does not notice |
 
-Options: `--timeout MS`, `--json`, and `--github` for `check` and `diff`, which marks problems on the lines of a pull request.
+| Option | What it does |
+| --- | --- |
+| `--timeout MS` | How long the solver may think about each goal |
+| `--tests FILE` | With `check`, writes each counterexample as a test for pytest, which fails until the function does what it promises. A file that was not written this way is left alone |
+| `--jobs N` | How many processes to use. By default it depends on your computer, and small projects use one |
+| `--no-cache` | Proves everything again. Otherwise a function is only looked at again if it, a contract it relies on or pyproven has changed |
+| `--json` | Writes the results as JSON |
+| `--github` | With `check` and `diff`, marks problems on the lines of a pull request |
+
+Proofs are remembered in the cache folder of your user, never in the project, so nothing in a repository can claim to be proved. `PYPROVEN_CACHE` names another folder.
 
 In a GitHub workflow, this does both `check` and, on pull requests, `diff`:
 
 ```yaml
 - uses: actions/checkout@v7
-- uses: probita-ai/pyproven@v0.6.0
+- uses: probita-ai/pyproven@v0.7.0
   with:
     paths: src
 ```
@@ -103,18 +120,19 @@ from pyproven.std.lists import index_of, swap
 
 ## What it supports
 
-- `int`, `bool`, `str`, `float`, `list`, `dict`, `set`, `tuple[int, str]`, `int | None`, and classes with `@dataclass(frozen=True)`, all with type annotations
+- `int`, `bool`, `str`, `float`, `list`, `dict`, `set`, `tuple[int, str]`, `int | None`, classes with `@dataclass` or `@dataclass(frozen=True)`, and type variables, all with type annotations
 - `if`, `while`, `for` over a `range`, a list, a text, a dict, a set, `d.items()`, `d.values()` or `enumerate(...)`, `break`, `continue`, `return`, `assert`, `raise`
-- `try` with `except KeyError:`, `except (KeyError, IndexError) as e:`, `except Exception:` and `else`
+- `try` with `except KeyError:`, `except (KeyError, IndexError) as e:`, `except Exception:`, `else` and `finally`
 - Arithmetic, comparisons, `and`, `or`, `not`, `in`, `a if c else b`, slices, f-strings, `[f(x) for x in xs]` without `if`
 - `len`, `abs`, `min`, `max`, `str`, `list(d)` for the keys of a dict or set, and copies with `list(xs)`, `dict(d)`, `set(s)` or `.copy()`
-- On lists: `append`, `extend`, `pop()`, `clear`, `xs[i] = x`, `+=`. On dicts: `d[k] = v`, `del d[k]`, `get`, `pop`, `clear`. On sets: `add`, `remove`, `discard`, `clear`
+- On lists, also inside other lists, dicts and objects as in `grid[i][j] = x`: `append`, `extend`, `pop()`, `clear`, `xs[i] = x`, `+=`. On dicts: `d[k] = v`, `del d[k]`, `get`, `pop`, `clear`. On sets: `add`, `remove`, `discard`, `clear`
 - On texts: `startswith`, `endswith`, `find`, `removeprefix`, `removesuffix`
-- Calls to functions with contracts in the same file, in other files of the project, and in `pyproven.std`, by name or through the file as in `prices.total(x)`
+- Calls to functions and methods with contracts in the same file, in other files of the project, and in `pyproven.std`, by name or through the file as in `prices.total(x)`
+- `async def`, `await`, `asyncio.sleep` and `asyncio.gather`
 
 Anything else is refused with the line it is on. It is never guessed.
 
-Not supported yet: `finally`, classes that change, functions as arguments, generic functions, `async`, comparing texts with `<`, and changing a list inside a list. A whole number and a float can't be mixed, except for numbers written in the code, as in `x / 2`.
+Not supported yet: classes that are not dataclasses or are based on another class, generic classes, `with`, `match`, functions that return a function, and comparing texts with `<`. A whole number and a float can't be mixed, except for numbers written in the code, as in `x / 2`.
 
 ## Errors that are handled
 
@@ -134,7 +152,88 @@ A handler takes the errors of `raise`, of functions with `raises`, and of `d[k]`
 - If a function that changes a list ends in an error, nothing is known about what is in that list
 - What `[...]`, `all(...)` and `any(...)` work out must not fail, also inside `try`. Neither must an `assert`
 - A wrong type or `None`, an `assert` that fails and a broken `requires` are never left to a handler. It is still proved that they don't happen
+- `finally` runs however the body is left, and what it does is proved for each of those ways
 - `e` can only be used in the message of another error, as `{e}` in an f-string, `str(e)`, `repr(e)` or on its own, as in `raise ValueError(f"no price: {e}") from e`
+
+## Classes and methods
+
+```python
+from dataclasses import dataclass
+from pyproven import ensures, modifies, old, raises, requires
+
+@dataclass
+class Account:
+    owner: str
+    balance: int = 0
+
+    def withdraw(self, amount: int) -> None:
+        requires(amount > 0)
+        modifies(self)
+        raises(ValueError, amount > self.balance)
+        ensures(lambda: self.balance == old(self.balance) - amount)
+        if amount > self.balance:
+            raise ValueError("not enough")
+        self.balance -= amount
+```
+
+- A method is like any other function, with the object as its first parameter. Only methods with a contract can be called in checked functions
+- Fields that a method never changes stay as they are for its callers, so its contract doesn't have to say so. `diff` tells when a method starts to change one more
+- Fields can hold lists, dicts, sets and other objects, except in a frozen class. `field(default_factory=list)` works, also with `dict` and `set`
+- What is put into a field or a list must be new or a copy, such as `list(xs)`, or `[list(row) for row in grid]` for lists in a list, if the function changes anything. Otherwise two places could hold the same list, and a change to one would go unseen
+- `eq=False`, `order=True`, `__post_init__`, other methods with `__` around their name, properties and static methods are not supported, and neither is a class that is based on another one or has others based on it in the same file
+
+## Any type, and functions as arguments
+
+```python
+from collections.abc import Callable
+from typing import TypeVar
+from pyproven import ensures, invariant
+
+T = TypeVar("T")
+
+def keep(wanted: Callable[[T], bool], xs: list[T]) -> list[T]:
+    ensures(lambda r: all(wanted(x) for x in r))
+    out: list[T] = []
+    for x in xs:
+        invariant(all(wanted(y) for y in out))
+        if wanted(x):
+            out.append(x)
+    return out
+
+def affordable(prices: list[int], budget: int) -> list[int]:
+    ensures(lambda r: all(p <= budget for p in r))
+    return keep(lambda p: p <= budget, prices)
+```
+
+A generic function is proved once, for every type. `def keep[T](...)` works too, in Python 3.12 and later.
+
+- `T` can be any type whose values can't change and are not `None`. If the function compares such values, `T` can't be or hold a `float`, because `nan` is not equal to itself
+- Type variables with a bound or a list of types are not supported
+- As a `Callable`, you can give a lambda, a function with a contract, or `len`, `abs`, `str`, `min` or `max`. It takes and gives values that can't change
+- The function you give must work for every value of the type, since it isn't known which ones it will get. `lambda x: 10 // x` is refused, and so is a function whose `requires` some value breaks
+- A lambda can't call functions with contracts. Give the function itself instead
+- A function with a contract must be proved to always end before it can be given to another one. Otherwise what uses it is `conditional`
+
+## Functions that wait
+
+```python
+import asyncio
+from pyproven import ensures
+
+async def price_of(item: int) -> int:
+    ensures(lambda r: r == item * 10)
+    await asyncio.sleep(0.1)
+    return item * 10
+
+async def total() -> int:
+    ensures(lambda r: r == 30)
+    a, b = await asyncio.gather(price_of(1), price_of(2))
+    return a + b
+```
+
+- An `async` function can't take a list, dict, set or object that can change, since other tasks could change it while this one waits. It can make and return them
+- `await` goes right before the call of an `async` function with a contract, `asyncio.sleep` or `asyncio.gather`. Tasks, `async for` and `async with` are not supported
+- Functions with `raises` can't be used in `asyncio.gather`, because an error in one leaves the others running
 
 ## Other files
 
@@ -147,7 +246,7 @@ def cost(item: Item) -> int:
     return prices.total(item, 2)
 ```
 
-Functions with contracts and frozen dataclasses can be imported by name, also with `as`, with a relative import such as `from .prices import total`, and through an `__init__.py`. They can also be used through their file, as `prices.total(...)` after `from shop import prices` or `import shop.prices as prices`, and as `shop.prices.total(...)` after `import shop.prices`. The same goes for types, as in `item: models.Item`. A function from another file is proved in that file. If it isn't proved, what uses it is `conditional`.
+Functions with contracts and dataclasses can be imported by name, also with `as`, with a relative import such as `from .prices import total`, and through an `__init__.py`. They can also be used through their file, as `prices.total(...)` after `from shop import prices` or `import shop.prices as prices`, and as `shop.prices.total(...)` after `import shop.prices`. The same goes for types, as in `item: models.Item`. A function from another file is proved in that file. If it isn't proved, what uses it is `conditional`.
 
 - Imports are looked up from the folder of the file, from each folder above it up to the one with `.git`, or else the last one with `pyproject.toml` or `setup.py`, and from `src` next to those
 - If more than one file fits, or none, using the name is refused. So is anything from a file that Python would load twice, as `shop.models` and as `src.shop.models`, or from a package that changes its `__path__`
@@ -161,7 +260,10 @@ Functions with contracts and frozen dataclasses can be imported by name, also wi
 ## Limits
 
 - Types are taken from the annotations. Python doesn't check those, so use a type checker too. A parameter that says `float` must be given a float, not a whole number
-- A list, dict or set in `modifies` must not also be passed as another argument, or be inside one. Calls in checked functions are proved not to
+- A list, dict, set or object in `modifies` must not also be passed as another argument, or be inside one. Neither may one list or object be in two places inside it, as in `[row, row]`. Calls in checked functions are proved not to
+- An object is taken to be of exactly the class that is written, not of a class based on it in another file
+- A function given as an argument by code that is not checked must always give an answer, the same one for the same values, and change nothing
+- An `async` function that is cancelled or runs into a timeout ends early, without what it promises
 - Characters above U+2FFFF are not covered
 - Turning whole numbers of more than 4300 digits into text raises an error in Python, which is not covered
 - The order of a dict or set is taken as unknown, also where Python keeps it
@@ -178,8 +280,8 @@ uv venv && uv pip install -e . pytest
 .venv/bin/pytest
 ```
 
-`tests/fuzz.py` and `tests/fuzz_values.py` write random functions, run them, and report any proof that a real run contradicts. `tests/fuzz_modules.py` does the same with random files and imports, and with `--classes` for classes that files share.
+`tests/fuzz.py`, `tests/fuzz_values.py` and `tests/fuzz_classes.py` write random functions, run them, and report any proof that a real run contradicts. `tests/fuzz_modules.py` does the same with random files and imports, and with `--classes` for classes that files share. `tests/all_pairs.py` leaves nothing to chance: it tries every way to look at a list or object with every way to change it. All of it takes some minutes, and `--part 1/8` does a part.
 
 `python scripts/site.py` writes the documentation to `site/`. It is made from this file and from the library, and published on each push to `main`.
 
-To release, change the version in `pyproject.toml`, `action.yml` and the workflow example above on a branch, merge it, then push a tag such as `v0.6.0` from `main`. A workflow runs the tests and publishes that version to PyPI.
+To release, change the version in `pyproject.toml`, `action.yml` and the workflow example above on a branch, merge it, then push a tag such as `v0.7.0` from `main`. A workflow runs the tests and publishes that version to PyPI.

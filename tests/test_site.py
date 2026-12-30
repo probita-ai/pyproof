@@ -28,3 +28,11 @@ def test_page_is_whole() -> None:
     assert len(ids) == len(set(ids))
     assert set(re.findall(r'href="#([^"]+)"', page)) <= set(ids)
     assert {f.name for g in site.GROUPS for f in site.functions(g)} == set(site.EXAMPLES)
+
+
+def test_the_examples_in_the_readme() -> None:
+    text = (Path(__file__).parent.parent / "README.md").read_text()
+    blocks = [b for b in re.findall(r"^```python\n(.*?)^```$", text, flags=re.S | re.M) if "ensures(" in b and "from shop" not in b]
+    assert len(blocks) >= 6
+    for b in blocks:
+        assert {r.status for r in check(b)} == {"verified"}, b

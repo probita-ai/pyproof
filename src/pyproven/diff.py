@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import ast
+from copy import deepcopy
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .module import Function, Module, Report, dotted
 from .project import Files, load
-from .verify import check, makes_new, prove
+from .verify import check, compares, makes_new, prove, touched
 
 NAMES = {"requires", "ensures", "modifies", "raises", "old"}
 WORDS = {"requires": "it now needs more from its callers", "raises": "it may now raise an error where it did not", "ensures": "it no longer promises this", "assert": "it no longer raises this"}
@@ -130,20 +131,25 @@ def changes(old: Module, new: Module, now: bytes, timeout: int) -> list[Change]:
             c.findings.append(Finding("weaker", "it is no longer proved that it always ends"))
         if makes_new(f) and not makes_new(g):
             c.findings.append(Finding("weaker", "what it returns may now be one of its arguments, or be shared with one"))
+        if f.names and g.names and compares(g) and not compares(f):
+            c.findings.append(Finding("weaker", "it now compares values of any type, so it cannot be used with floats any more"))
         c.findings += [Finding("weaker", f"it may now change `{x}`") for x in g.modifies if x not in f.modifies and x in f.params]
+        if more := touched(g) - touched(f):
+            fields = sorted(f"{n}.{g.params[n].fields[i]}" for n, i in more if n in f.modifies)
+            c.findings += [Finding("weaker", f"it may now change `{x}`, which it left alone before") for x in fields]
         used = {r for r in {**old.records, **new.records} if old.records.get(r) != new.records.get(r) or old.defaults.get(r, {}).keys() != new.defaults.get(r, {}).keys() or any(ast.dump(v) != ast.dump(new.defaults[r][k]) for k, v in old.defaults.get(r, {}).items())}
         mentioned = {dotted(n) for n in ast.walk(f.node) if isinstance(n, (ast.Name, ast.Attribute))}
-        if ast.unparse(f.node.args) != ast.unparse(g.node.args) or f.ret != g.ret or used & mentioned:
+        if ast.unparse(f.node.args) != ast.unparse(g.node.args) or f.params != g.params or f.waits != g.waits or f.ret != g.ret or used & mentioned:
             c.findings.append(Finding("review", "its parameters, its result or a class it uses changed, so the contracts cannot be compared"))
             continue
-        if not any(x.kind == "weaker" and "may now change" in x.message for x in c.findings):
+        if not any(x.kind == "weaker" and "may now change" in x.message and "left alone" not in x.message for x in c.findings):
             c.findings += stand_in(now, new, f, g, timeout)
     return out
 
 
 def stand_in(source: bytes, new: Module, f: Function, g: Function, timeout: int) -> list[Finding]:
     """Proves that the new function can be used wherever the old one was: the old contract, with a call to the new function as its body."""
-    name = f"{f.node.name}__before"
+    name = f"{f.name.replace('.', '_')}__before"
     out = []
     contracts = [s for s in f.node.body if isinstance(s, ast.Expr) and s not in f.body and not isinstance(s.value, ast.Constant)]
     # Whether it ends is compared apart from this.
@@ -163,10 +169,18 @@ def stand_in(source: bytes, new: Module, f: Function, g: Function, timeout: int)
         body.append(ast.If(when, [*needs, ast.Assert(still, None), ast.Raise(ast.Name(error, ast.Load()), None)], []))
     if out:
         return out
-    a = f.node.args
-    call = ast.Call(ast.Name(f.node.name, ast.Load()), [ast.Name(p.arg, ast.Load()) for p in [*a.posonlyargs, *a.args]], [ast.keyword(p.arg, ast.Name(p.arg, ast.Load())) for p in a.kwonlyargs])
+    a = deepcopy(f.node.args)
+    given: list[ast.expr] = [ast.Name(p.arg, ast.Load()) for p in [*a.posonlyargs, *a.args]]
+    what: ast.expr = ast.Name(f.node.name, ast.Load())
+    if "." in f.name:
+        # Outside the class, the object needs a type like any other parameter.
+        [*a.posonlyargs, *a.args][0].annotation = ast.Name(f.name.split(".")[0], ast.Load())
+        what = ast.Attribute(given.pop(0), f.node.name, ast.Load())
+    call: ast.expr = ast.Call(what, given, [ast.keyword(p.arg, ast.Name(p.arg, ast.Load())) for p in a.kwonlyargs])
+    if f.waits:
+        call = ast.Await(call)
     body.append(ast.Return(call) if f.ret.kind != "None" else ast.Expr(call))
-    wrapper = ast.FunctionDef(name=name, args=a, body=[*contracts, *body], decorator_list=[], returns=f.node.returns, type_params=[])
+    wrapper = (ast.AsyncFunctionDef if f.waits else ast.FunctionDef)(name=name, args=a, body=[*contracts, *body], decorator_list=[], returns=f.node.returns, type_params=[])
     used = {n.func.id for s in contracts for n in ast.walk(s) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in NAMES}
     lines = [f"from pyproven import {n}" for n in sorted(used - new.contracts)]
     tree = ast.parse(source)
@@ -179,7 +193,7 @@ def stand_in(source: bytes, new: Module, f: Function, g: Function, timeout: int)
         if x.reason in ("trivial", "contradiction"):
             continue
         kind = "requires" if x.kind == "assert" and x.text in needed else x.kind
-        what = f"{WORDS.get(kind, kind)}: {x.text.removesuffix(f', needed by {f.node.name}')}"
-        out.append(Finding("weaker", what, x.example) if x.reason == "false" else Finding("review", f"could not decide this in time: {x.text}"))
+        told = f"{WORDS.get(kind, kind)}: {x.text.removesuffix(f', needed by {f.name}')}"
+        out.append(Finding("weaker", told, x.example) if x.reason == "false" else Finding("review", f"could not decide this in time: {x.text}"))
     return out
 

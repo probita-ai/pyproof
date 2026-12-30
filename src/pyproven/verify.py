@@ -8,18 +8,22 @@ from __future__ import annotations
 import ast
 import builtins
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from contextlib import contextmanager
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import z3
 
 from .expressions import Expressions, Span
 from .module import ERRORS, Failure, Function, Module, Report, Unsupported, argument, bound_names, contract_call, dotted, refuse
 from .project import Files, load
-from .types import INT, NONE, STR, Type, changeable, make, part, size
-from .values import NOTHING, Frame, NeedsTracking, Ref, State, V, Value
+from .types import BOOL, CHANGING, INT, KEYS, NONE, STR, Known, Type, changeable, has_float, has_var, learn, make, part, size, sort, swap, var_as_key
+from .values import NOTHING, Frame, Heap, NeedsTracking, Ref, State, V, Value
+
+if TYPE_CHECKING:
+    from .ahead import Done
 
 __all__ = ["check", "Module", "Report", "Failure"]
 MAX_PATHS = 1000
@@ -71,6 +75,8 @@ class Run(Expressions):
         super().__init__(f, report, timeout, dry)
         self.paths = 0
         self.calls: set[Function] = set()
+        # Those that are given to other functions, which take for granted that they always give an answer.
+        self.passed: set[Function] = set()
         self.loops_end = True
         self.exits: list[Exit] = []
         # The `try` statements around the code being run, and the errors being handled.
@@ -125,10 +131,11 @@ class Run(Expressions):
 
     def run(self) -> None:
         f = self.f
+        self.compares |= any(map(var_as_key, [*f.params.values(), f.ret]))
         st = State({}, [])
         for name, t in f.params.items():
             e = self.fresh(name, t, st)
-            st.env[name] = self.keep(t, e, st, True) if t.kind in ("list", "dict", "set") else V(t, e, changeable(t))
+            st.env[name] = self.keep(t, e, st, True) if t.kind in CHANGING else V(t, e, changeable(t))
             self.declared[name] = t
         self.entry, self.entry_heap = dict(st.env), dict(st.heap)
         for x in f.requires:
@@ -212,8 +219,19 @@ class Run(Expressions):
             st.env = env
 
     def ended(self, st: State, v: Value | None, error: str | None = None) -> None:
+        for n in self.f.modifies:
+            if isinstance(w := self.entry[n], Ref) and w.t.kind == "object":
+                self.touched |= {(n, i) for i in self.apart_in(w.t, self.entry_heap[w.id], st.heap[w.id])}
         changed = [st.heap[w.id] for n in self.f.modifies if isinstance(w := self.entry[n], Ref)]
         self.exits.append(Exit(list(st.facts), ([] if v is None or v.t == NONE else [self.look(v, st)]) + changed, error, st.abstract))
+
+    def apart_in(self, t: Type, a: z3.ExprRef, b: z3.ExprRef) -> list[int]:
+        """The fields that may not be the same."""
+        return [i for i in range(len(t.args)) if not part(t, a, i).eq(part(t, b, i))]
+
+    def partly(self, name: str, t: Type, now: z3.ExprRef, fields: set[int], st: State) -> z3.ExprRef:
+        """An object with anything at all in some of its fields."""
+        return make(t, *[self.fresh(f"{name}.{f}", a, st) if i in fields else part(t, now, i) for i, (f, a) in enumerate(zip(t.fields, t.args))])
 
     def leave(self, v: Value, at: ast.AST, st: State) -> None:
         self.ended(st, v)
@@ -244,31 +262,33 @@ class Run(Expressions):
 
     def statement(self, s: ast.stmt, st: State) -> list[tuple[str, State]]:
         self.paths += 1
+        self.views = 0
         if self.paths > 50 * MAX_PATHS:
             raise Unsupported(s, "too many paths through this function; split it into smaller ones")
         match s:
             case ast.Pass() | ast.Expr(value=ast.Constant(value=str())):
                 pass
-            case ast.Expr(value=ast.Call()):
+            case ast.Expr(value=ast.Await(value=x)) if self.from_asyncio(x, "gather", st):
+                self.code(s, "wait for anything")
+                self.gathered(s.value, st)
+            case ast.Expr(value=ast.Call() | ast.Await()):
                 self.ev(s.value, st)
             case ast.Assign(targets=[target]):
                 self.assign(target, s.value, st)
             case ast.AnnAssign(target=ast.Name(id=name)):
-                t = self.m.type(s.annotation, s)
+                t = self.m.type(s.annotation, s, self.f.names)
+                self.compares |= var_as_key(t)
                 if self.declared.setdefault(name, t) != t:
                     raise Unsupported(s, f"`{name}` is given two types")
                 if s.value is not None:
                     self.assign(s.target, s.value, st)
             case ast.AugAssign():
                 self.change(s, st)
+            case ast.Delete(targets=[ast.Subscript(value=ast.Subscript() | ast.Attribute()) as target]):
+                with self.within(target.value, s, st) as inner:
+                    self.leave_out(inner, target, s, st)
             case ast.Delete(targets=[ast.Subscript() as target]):
-                v = self.ev(target.value, st)
-                if not isinstance(v, Ref) or v.t.kind != "dict":
-                    raise Unsupported(s, "only a key of a dict can be deleted")
-                k = self.plain(target.slice, v.t.args[0], st)
-                now = self.look(v, st)
-                self.prove("key", f"{ast.unparse(target.slice)} is in {ast.unparse(target.value)}", s, part(v.t, now, 0)[k], st)
-                self.write(v, self.without_key(v.t, now, k), s, st)
+                self.leave_out(self.ev(target.value, st), target, s, st)
             case ast.Assert():
                 before, ends = dict(st.heap), len(self.exits) + self.catches
                 test = self.truth(s.test, st)
@@ -300,6 +320,14 @@ class Run(Expressions):
                 raise Unsupported(s, f"{type(s).__name__} is not supported yet: {ast.unparse(s).splitlines()[0]}")
         return [("next", st)]
 
+    def leave_out(self, v: Value, target: ast.Subscript, s: ast.AST, st: State) -> None:
+        if not isinstance(v, Ref) or v.t.kind != "dict":
+            raise Unsupported(s, "only a key of a dict can be deleted")
+        k = self.plain(target.slice, v.t.args[0], st)
+        now = self.look(v, st)
+        self.prove("key", f"{ast.unparse(target.slice)} is in {ast.unparse(target.value)}", s, part(v.t, now, 0)[k], st)
+        self.write(v, self.without_key(v.t, now, k), s, st)
+
     def give_back(self, s: ast.Return, st: State) -> None:
         ret, self.returned, self.packed = self.f.ret, [], []
         if s.value is None:
@@ -325,11 +353,68 @@ class Run(Expressions):
                 v = self.fit(v, ret, s.value or s, st)
             finally:
                 self.returning = before
+        if isinstance(v, V) and v.inner:
+            self.packed += st.heap.items()
+        self.give(v, s, st, list(self.returned), list(self.packed))
+
+    def give(self, v: Value, s: ast.Return, st: State, returned: list[int], packed: list[tuple[int, z3.ExprRef]]) -> None:
+        """Leave the function, by way of the `finally` around this if there is one."""
+        if self.finally_first(lambda x: self.give(v, s, x, returned, packed), "", st, s):
+            return
+        if any(not st.heap[i].eq(x) for i, x in packed):
+            raise Unsupported(s, "a list, dict or set in what this returns is changed before the function ends; return a copy")
+        self.returned = returned
         self.leave(v, s, st)
 
+    def finally_first(self, then: Callable[[State], None], error: str, st: State, at: ast.AST) -> bool:
+        """Whether a `finally` is run before this. It then goes on with `then`."""
+        frame = next((f for f in reversed(self.frames) if f.final), None)
+        if frame:
+            self.hold(frame, then, error, st, at)
+        return frame is not None
+
+    def hold(self, frame: Frame, then: int | Callable[[State], None], error: str, st: State, at: ast.AST) -> None:
+        self.catches += 1
+        # This also ends the handlers it comes from, and with them the names they gave to their errors.
+        for _, name in self.handling[frame.depth :]:
+            if name:
+                st.env.pop(name, None)
+                st.errors -= {name}
+        # Leave out what cannot happen, which is most of it.
+        if self.solver(st, 1000).check() != z3.unsat:
+            frame.found.append((then, error, st))
+        if len(frame.found) > MAX_PATHS:
+            raise Unsupported(at, "too many ways out of this `try`; split it into smaller functions")
+
     def attempted(self, s: ast.Try, st: State) -> list[tuple[str, State]]:
-        if s.finalbody:
-            raise Unsupported(s, "`finally` is not supported yet")
+        if not s.finalbody:
+            return self.handled(s, st)
+        for x in s.finalbody:
+            for n in ast.walk(x):
+                if isinstance(n, ast.Return) or (isinstance(n, ast.Raise) and n.exc is None):
+                    raise Unsupported(n, f"`{'return' if isinstance(n, ast.Return) else 'raise'}` in `finally` can hide an error, so it is not supported there")
+        frame = Frame([], len(self.handling), final=True)
+        self.frames.append(frame)
+        try:
+            ends = self.handled(s, st)
+        finally:
+            self.frames.pop()
+        out: list[tuple[str, State]] = []
+        for kind, x in ends:
+            out += [(kind, y) for y in self.finish(s, x)]
+        for then, _, x in frame.found:
+            assert not isinstance(then, int)
+            for y in self.finish(s, x):
+                then(y)
+        return out
+
+    def finish(self, s: ast.Try, st: State) -> list[State]:
+        ends = self.block(s.finalbody, st)
+        if any(kind != "next" for kind, _ in ends):
+            raise Unsupported(s, "`break` and `continue` in `finally` can hide an error, so they are not supported there")
+        return [x for _, x in ends]
+
+    def handled(self, s: ast.Try, st: State) -> list[tuple[str, State]]:
         handlers = []
         for h in s.handlers:
             names = h.type.elts if isinstance(h.type, ast.Tuple) else [h.type]
@@ -349,6 +434,7 @@ class Run(Expressions):
         for kind, x in ends:
             out += self.block(s.orelse, x) if kind == "next" else [(kind, x)]
         for i, error, x in frame.found:
+            assert isinstance(i, int)
             name = s.handlers[i].name
             self.handling.append((error, name))
             if name:
@@ -370,20 +456,16 @@ class Run(Expressions):
         return any(issubclass(getattr(builtins, error), getattr(builtins, n)) for frame in self.frames for names in frame.handlers for n in names)
 
     def caught(self, error: str, st: State, at: ast.AST) -> bool:
+        final: Frame | None = None
         for frame in reversed(self.frames):
+            if frame.final:
+                final = final or frame
             for i, names in enumerate(frame.handlers):
                 if any(issubclass(getattr(builtins, error), getattr(builtins, n)) for n in names):
-                    self.catches += 1
-                    # An error also ends the handlers it comes from, and with them the names they gave to theirs.
-                    for _, name in self.handling[frame.depth :]:
-                        if name:
-                            st.env.pop(name, None)
-                            st.errors -= {name}
-                    # Leave out what cannot happen, which is most of it.
-                    if self.solver(st, 1000).check() != z3.unsat:
-                        frame.found.append((i, error, st))
-                    if len(frame.found) > MAX_PATHS:
-                        raise Unsupported(at, "too many errors to handle here; split it into smaller functions")
+                    if final:
+                        self.hold(final, lambda x: self.caught(error, x, at) and None, error, st, at)
+                    else:
+                        self.hold(frame, i, error, st, at)
                     return True
         return False
 
@@ -424,16 +506,26 @@ class Run(Expressions):
         whens = [when for n, when in self.throws if n == error]
         if not whens:
             raise Unsupported(s, f"say when this happens, at the top of the function: raises({error}, ...)")
-        self.ended(st, None, error)
         self.prove("raises", f"{error} is only raised when it should be", s, z3.And(z3.Or(*whens), *[z3.Not(when) for n, when in self.throws if n != error]), st)
+        self.escape(error, st, s)
+
+    def escape(self, error: str, st: State, at: ast.AST) -> None:
+        """An error leaves the function."""
+        if not self.finally_first(lambda x: self.escape(error, x, at), error, st, at):
+            self.ended(st, None, error)
 
     def assign(self, target: ast.expr, value: ast.expr, st: State) -> None:
         if isinstance(target, ast.Name):
             known = self.declared.get(target.id) or (st.env[target.id].t if target.id in st.env else self.wanted.get(target.id))
             self.bind(target.id, self.ev(value, st, known), value, st)
-        elif isinstance(target, ast.Tuple) and all(isinstance(t, (ast.Name, ast.Subscript)) for t in target.elts):
+        elif isinstance(target, ast.Tuple) and all(isinstance(t, (ast.Name, ast.Subscript, ast.Attribute)) for t in target.elts):
             if isinstance(value, ast.Tuple) and len(value.elts) == len(target.elts):
                 vs = [self.ev(x, st, self.declared.get(t.id) or self.wanted.get(t.id) if isinstance(t, ast.Name) else None) for x, t in zip(value.elts, target.elts)]
+            elif isinstance(value, ast.Await) and self.from_asyncio(value.value, "gather", st):
+                self.code(value, "wait for anything")
+                vs = self.gathered(value, st)
+                if len(vs) != len(target.elts) or any(v.t == NONE for v in vs):
+                    raise Unsupported(target, f"this does not take apart into {len(target.elts)} values: {ast.unparse(value)}")
             else:
                 v = self.ev(value, st)
                 if v.t.kind != "tuple" or len(v.t.args) != len(target.elts):
@@ -442,9 +534,8 @@ class Run(Expressions):
                 vs = [V(t, part(v.t, self.look(v, st), i), shared and changeable(t)) for i, t in enumerate(v.t.args)]
             for t, v in zip(target.elts, vs):
                 self.store(t, v, value, st)
-        elif isinstance(target, ast.Subscript):
-            v = self.ev(value, st)
-            self.store(target, v, value, st)
+        elif isinstance(target, (ast.Subscript, ast.Attribute)):
+            self.store(target, self.ev(value, st, self.kind_at(target, st)), value, st)
         else:
             raise Unsupported(target, f"this cannot be given a value: {ast.unparse(target)}")
 
@@ -458,11 +549,39 @@ class Run(Expressions):
     def store(self, target: ast.expr, v: Value, at: ast.AST, st: State) -> None:
         if isinstance(target, ast.Name):
             return self.bind(target.id, v, at, st)
-        assert isinstance(target, ast.Subscript)
-        c = self.ev(target.value, st)
+        assert isinstance(target, (ast.Subscript, ast.Attribute))
+        # The value has been worked out, and is not a part of anything that can change.
+        self.views = 0
+        if isinstance(target.value, (ast.Subscript, ast.Attribute)):
+            with self.within(target.value, target, st) as inner:
+                self.put(inner, target, v, at, st)
+        else:
+            self.put(self.ev(target.value, st), target, v, at, st)
+
+    def replaced(self, c: Ref, field: int | None, t: Type) -> None:
+        """Another list or object is put in here. It may be equal to the one before, but it is not the same one, which
+        matters to callers that are about to change that."""
+        i = c.id
+        if changeable(t):
+            self.swapped.add(i)
+        while i in self.part_of:
+            i, field = self.part_of[i], self.part_in[i]
+        if changeable(t) and field is not None:
+            self.touched |= {(n, field) for n in self.f.modifies if isinstance(w := self.entry[n], Ref) and w.id == i}
+
+    def put(self, c: Value, target: ast.Subscript | ast.Attribute, v: Value, at: ast.AST, st: State) -> None:
+        if isinstance(target, ast.Attribute):
+            if not isinstance(c, Ref) or c.t.kind != "object" or target.attr not in c.t.fields:
+                raise Unsupported(target, f"this cannot be changed here: {ast.unparse(target)}")
+            i = c.t.fields.index(target.attr)
+            new = self.placed(self.fit(v, c.t.args[i], at, st), at, st)
+            self.replaced(c, i, c.t.args[i])
+            self.write(c, self.rebuilt(self.look(c, st), [(c.t, i)], new.e), target, st)
+            return
         if not isinstance(c, Ref) or c.t.kind not in ("list", "dict") or isinstance(target.slice, ast.Slice):
             raise Unsupported(target, f"this cannot be changed here: {ast.unparse(target)}")
         x = self.placed(self.fit(v, c.t.args[-1], at, st), at, st)
+        self.replaced(c, None, c.t.args[-1])
         if c.t.kind == "dict":
             k = self.plain(target.slice, c.t.args[0], st)
             self.write(c, self.with_key(c.t, self.look(c, st), k, x.e), target, st)
@@ -478,21 +597,25 @@ class Run(Expressions):
             v = self.ev(read, st)
             if v.t.kind == "optional" and changeable(v.t):
                 raise Unsupported(s, f"this may change a list that something else has too: {ast.unparse(s)}")
-            if v.t.kind in ("list", "dict", "set"):
+            if v.t.kind in CHANGING:
                 # `xs += ys` changes the list itself.
                 if v.t.kind != "list" or not isinstance(v, Ref) or not isinstance(s.op, ast.Add):
                     raise Unsupported(s, f"this is not supported on {v.t}: {ast.unparse(s)}")
                 return self.extend(v, s.value, s, st)
             e = ast.copy_location(ast.BinOp(read, s.op, s.value), s)
             return self.bind(s.target.id, self.operate(e, v, self.ev(s.value, st, v.t), st), s, st)
-        if isinstance(s.target, ast.Subscript) and not isinstance(s.target.slice, ast.Slice):
+        if isinstance(s.target, ast.Attribute) or not isinstance(s.target.slice, ast.Slice):
             # The list and the place are worked out once, so neither may do anything else.
-            if any(isinstance(n, ast.Call) and not (isinstance(n.func, ast.Name) and n.func.id in ("len", "abs", "min", "max")) for n in ast.walk(s.target)):
-                raise Unsupported(s, f"work out the place first: {ast.unparse(s)}")
-            read = ast.copy_location(ast.Subscript(s.target.value, s.target.slice, ast.Load()), s)
+            self.once(s.target, s)
+            read = ast.copy_location(ast.Attribute(s.target.value, s.target.attr, ast.Load()) if isinstance(s.target, ast.Attribute) else ast.Subscript(s.target.value, s.target.slice, ast.Load()), s)
             v = self.ev(read, st)
             if changeable(v.t):
-                raise Unsupported(s, f"this is not supported: {ast.unparse(s)}")
+                if v.t.kind != "list" or not isinstance(s.op, ast.Add):
+                    raise Unsupported(s, f"this is not supported: {ast.unparse(s)}")
+                # `grid[i] += ys` changes the inner list itself.
+                self.views = 0
+                with self.within(s.target, s, st) as inner:
+                    return self.extend(inner, s.value, s, st)
             e = ast.copy_location(ast.BinOp(read, s.op, s.value), s)
             before = dict(st.heap)
             new = self.operate(e, v, self.ev(s.value, st, v.t), st)
@@ -508,7 +631,7 @@ class Run(Expressions):
             raise Unsupported(s, "`else` on a loop is not supported")
         r = self.report
         before = r.goals, r.proved, len(r.failures)
-        changes: set[int] = set()
+        changes: set[tuple[int, int | None]] = set()
         lent: set[str] = set()
         found = [len(frame.found) for frame in self.frames]
         while True:
@@ -521,10 +644,10 @@ class Run(Expressions):
             del r.failures[before[2] :]
             for frame, n in zip(self.frames, found):
                 del frame.found[n:]
-            changes |= {x for x in again if isinstance(x, int)}
+            changes |= {x for x in again if isinstance(x, tuple)}
             lent |= {x for x in again if isinstance(x, str)}
 
-    def attempt(self, s: ast.While | ast.For, st: State, changes: set[int], lent: set[str], again: set[object]) -> list[tuple[str, State]]:
+    def attempt(self, s: ast.While | ast.For, st: State, changes: set[tuple[int, int | None]], lent: set[str], again: set[object]) -> list[tuple[str, State]]:
         body, invariants, measure = list(s.body), [], None
         while body and (kind := contract_call(body[0])) in ("invariant", "decreases"):
             first = body.pop(0)
@@ -548,7 +671,7 @@ class Run(Expressions):
             given = names & own
             names -= own
             if span.source is not None:
-                self.pinned.add(span.source)
+                self.pinned.add(span.source[0])
         elif measure is None:
             self.loops_end = False
         known = names & st.env.keys()
@@ -574,9 +697,9 @@ class Run(Expressions):
         head.abstract = True
         head.env = {n: v for n, v in head.env.items() if n not in own and (n not in names or n in known)}
         head.errors -= names | own
-        for i in changes:
-            t = self.kinds[i]
-            head.heap[i] = self.fresh("list", t, head)
+        for i in {i for i, _ in changes}:
+            t, fields = self.kinds[i], {f for j, f in changes if j == i and f is not None}
+            head.heap[i] = self.partly("object", t, head.heap[i], fields, head) if fields else self.fresh("list", t, head)
         for n in sorted(known):
             v = st.env[n]
             e = self.fresh(n, v.t, head)
@@ -614,15 +737,22 @@ class Run(Expressions):
             # The last number or, if there was none, what it was before.
             after.env[span.counter] = V(INT, z3.If(at > span.low, at - 1, self.look(st.env[span.counter], st)))
         ends = [after]
-        for kind, x in self.block(body, inside):
-            if span and span.source is not None and not x.heap[span.source].eq(base[span.source]):
+        going = len(self.going)
+        if span and (span.source is not None or span.loose):
+            self.going.append(span.source or (-1, None))
+        try:
+            rounds = self.block(body, inside)
+        finally:
+            del self.going[going:]
+        for kind, x in rounds:
+            if span and span.source is not None and (moved := self.moved(span.source[0], base, x)) and span.source[1] in (None, *moved):
                 raise Unsupported(s, "this changes the list, dict or set that the loop goes through")
             if kind == "break":
                 ends.append(x)
                 continue
             for i, e in base.items():
-                if i not in renamed and i not in changes and not x.heap[i].eq(e):
-                    again.add(i)
+                if i not in renamed and i in x.heap:
+                    again |= {(i, f) for f in self.moved(i, base, x)} - changes
             for n in known:
                 if n not in x.env:
                     raise Unsupported(s, f"`{n}` may be of another type after a round of this loop")
@@ -646,6 +776,12 @@ class Run(Expressions):
             out.append(("next", x))
         return out
 
+    def moved(self, i: int, before: Heap, now: State) -> list[int | None]:
+        """What changed of it: the fields of an object, or [None] for anything else."""
+        if now.heap[i].eq(before[i]):
+            return []
+        return [*self.apart_in(self.kinds[i], before[i], now.heap[i])] if self.kinds[i].kind == "object" else [None]
+
     def apart(self, s: ast.AST, st: State, known: set[str], before: State) -> None:
         """The start of a round takes each list the loop gives a new value for one that nothing else has."""
         for n in known:
@@ -661,20 +797,41 @@ class Run(Expressions):
 
     # ---- calls ----
 
-    def apply(self, name: str, g: Function, e: ast.Call, st: State) -> Value:
-        lending = self.lending is e
+    def apply(self, name: str, g: Function, e: ast.Call, st: State, this: ast.expr | None = None) -> Value:
+        lending, original = self.lending is e, g
+        waited, self.waiting = e in self.waiting, ()
+        if g.waits != waited:
+            raise Unsupported(e, f"{name} is async, so it needs `await` right before the call" if g.waits else f"{name} is not async, so there is nothing to wait for")
+        if waited:
+            self.found_waiting.add(e)
+            if self.together and g.raises:
+                raise Unsupported(e, f"{name} can raise an error, which leaves the others in asyncio.gather running; wait for it by itself")
+        views = self.views
         a = g.node.args
         order = [p.arg for p in [*a.posonlyargs, *a.args, *a.kwonlyargs]]
-        given = self.arguments(order, len(a.posonlyargs) + len(a.args), {p.arg for p in a.posonlyargs}, e, name)
+        own = 1 if this else 0
+        given = {order[0]: this} if this else {}
+        given |= self.arguments(order[own:], len(a.posonlyargs) + len(a.args) - own, {p.arg for p in [*a.posonlyargs, *a.args[:own]]}, e, name)
         defaults = dict(zip(reversed([p.arg for p in [*a.posonlyargs, *a.args]]), reversed(a.defaults)))
         defaults |= {p.arg: d for p, d in zip(a.kwonlyargs, a.kw_defaults) if d}
         for n in g.params:
             if n not in given and n not in defaults:
                 raise Unsupported(e, f"{name} also needs {n}")
         values: dict[str, Value] = {}
+        known: Known = {}
         for n, x in given.items():
-            v = self.ev(x, st, g.params[n])
+            if (t := g.params[n]).kind == "call":
+                continue
+            want = swap(t, known)
+            v = self.ev(x, st, None if has_var(t) and set(self.variables(t)) - set(known) else want)
+            learn(t, v.t, known)
             values[n] = self.named(v, x, st) if n in g.modifies else v
+        # A function looks at the variables it uses only when it is called.
+        for n, x in given.items():
+            if (t := g.params[n]).kind == "call":
+                values[n] = self.function(x, t, known, name, g, st)
+        if g.names:
+            g = self.instance(name, g, known, e)
         args: dict[str, Value] = {}
         # Which list an argument is, where only its value is passed on.
         came_from: dict[str, int] = {}
@@ -693,22 +850,27 @@ class Run(Expressions):
             v = args[n]
             if not isinstance(v, Ref):
                 raise Unsupported(e, f"{name} changes {n}, so it needs a list, dict or set with a name")
-            if any(m != n and isinstance(w, Ref) and w.id == v.id for m, w in args.items()):
+            if any(map(changeable, v.t.args)):
+                # It may change the lists inside this one as well.
+                self.views = views
+                for f in ({i for m, i in touched(original) if m == n} if v.t.kind == "object" else {None}):
+                    self.held(v, e, f)
+            if any(m != n and isinstance(w, Ref) and self.together_with(v.id, w.id) for m, w in args.items()):
                 raise Unsupported(e, f"{name} changes {n}, so the same one cannot also be given as another argument")
-            if any(m != n and isinstance(w, V) and w.inner and came_from.get(m, v.id) == v.id for m, w in args.items()):
+            if any(m != n and isinstance(w, V) and w.inner and self.together_with(v.id, came_from.get(m, v.id)) for m, w in args.items()):
                 raise Unsupported(e, f"{name} changes {n}, and another argument may hold it too; pass a copy")
-        if not g.home.library:
-            self.calls.add(g)
+        if not original.home.library:
+            self.calls.add(original)
         env, old = st.env, st.old
         st.env, st.old = args, None
         try:
-            with self.reading(g):
+            with self.reading(g, e):
                 for x in g.requires:
                     with self.silently():
                         claim = self.contract(x, st)
                     self.prove("requires", f"{ast.unparse(x)}, needed by {name}", e, claim, st)
                 # First of all, since a call that ends in an error has to get there too.
-                if g is self.f and g.decreases:
+                if original is self.f and g.decreases:
                     with self.silently():
                         now = self.measure(g.decreases, st)
                     assert self.start is not None
@@ -725,13 +887,18 @@ class Run(Expressions):
                         for n in g.modifies:
                             v = args[n]
                             assert isinstance(v, Ref)
-                            self.write(v, self.fresh(n, v.t, end), e, end)
+                            self.write(v, self.anything(n, v, original, end), e, end)
                         self.caught(error, end, e)
                         st.facts.append(z3.Not(when))
                     elif mine:
                         # The error passes through, which must be when this function says that it raises it.
                         end.abstract |= bool(g.modifies)
-                        self.ended(end, None, error)
+                        # It may have changed them before it raised the error.
+                        for n in g.modifies:
+                            v = args[n]
+                            assert isinstance(v, Ref)
+                            self.write(v, self.anything(n, v, original, end), e, end)
+                        self.escape(error, end, e)
                         allowed = z3.And(z3.Or(*mine), *[z3.Not(w) for n, w in self.throws if n != error])
                         self.prove("raises", f"{name} only raises {error} when this function should: {ast.unparse(x)}", e, z3.Implies(when, allowed), st)
                         st.facts.append(z3.Not(when))
@@ -741,7 +908,7 @@ class Run(Expressions):
                 for n in g.modifies:
                     v = args[n]
                     assert isinstance(v, Ref)
-                    self.write(v, self.fresh(n, v.t, st), e, st)
+                    self.write(v, self.anything(n, v, original, st), e, st)
                 r = V(g.ret, self.fresh(name, g.ret, st)) if g.ret != NONE else NOTHING
                 st.abstract = True
                 st.old = before
@@ -750,7 +917,7 @@ class Run(Expressions):
                         st.facts.append(self.promise(p, r, args, st))
         finally:
             st.env, st.old = env, old
-        if changeable(g.ret) and not makes_new(g):
+        if changeable(g.ret) and not makes_new(original):
             if self.tracking and not lending:
                 raise Unsupported(e, f"what {name} returns may be one of its arguments, or something in them, which could change; return a copy from it")
             if lending:
@@ -760,19 +927,199 @@ class Run(Expressions):
         return r
 
 
+    def together_with(self, a: int, b: int) -> bool:
+        """Whether one of these is the other, or a part of it."""
+        def around(i: int | None) -> Iterator[int]:
+            while i is not None:
+                yield i
+                i = self.part_of.get(i)
+
+        return a in around(b) or b in around(a)
+
+    def anything(self, n: str, v: Ref, g: Function, st: State) -> z3.ExprRef:
+        """What a call may leave in something that it changes."""
+        if v.t.kind == "object":
+            return self.partly(n, v.t, self.look(v, st), {i for m, i in touched(g) if m == n}, st)
+        return self.fresh(n, v.t, st)
+
+    def variables(self, t: Type) -> list[Type]:
+        return [t] if t.kind == "var" else [v for a in t.args for v in self.variables(a)]
+
+    def instance(self, name: str, g: Function, known: Known, e: ast.Call) -> Function:
+        """A generic function for the types it is used with here. It is proved once, for values that nothing is known about."""
+        for n, v in g.names.items():
+            t = known.get(v)
+            if t is None:
+                raise Unsupported(e, f"what `{n}` is for this call of {name} is not clear from its arguments")
+            if changeable(t) or t == NONE or t.kind in ("optional", "call"):
+                raise Unsupported(e, f"`{n}` of {name} would be {t} here, but only types of values that cannot change and are not None are supported")
+            if (has_float(t) or has_var(t)) and compares(g):
+                if has_float(t):
+                    raise Unsupported(e, f"{name} compares values of type `{n}`, which would be {t} here, and nan is not equal to itself")
+                self.compares = True
+        for t in [*g.params.values(), g.ret]:
+            self.keys(swap(t, known), name, e)
+        return replace(g, params={n: swap(t, known) for n, t in g.params.items()}, ret=swap(g.ret, known))
+
+    def keys(self, t: Type, name: str, e: ast.Call) -> None:
+        if t.kind in ("dict", "set") and t.args[0] not in KEYS and t.args[0].kind != "var":
+            raise Unsupported(e, f"{name} would have a {t} here, which is not supported")
+        for a in t.args:
+            self.keys(a, name, e)
+
+    def function(self, x: ast.expr, want: Type, known: Known, name: str, g: Function, st: State) -> Value:
+        """A function as an argument. It must work for every value, since it is not known which ones it will get."""
+        *takes, gives = want.args
+        if isinstance(x, ast.Name) and x.id in st.env and (v := st.env[x.id]).t.kind == "call":
+            if len(v.t.args) == len(want.args):
+                for a, b in zip(want.args, v.t.args):
+                    learn(a, b, known)
+            if v.t != Type("call", tuple(swap(t, known) for t in want.args)):
+                raise Unsupported(x, f"expected {want}, found {v.t}: {ast.unparse(x)}")
+            return v
+        own = dotted(x) if isinstance(x, (ast.Name, ast.Attribute)) else None
+        if own and own.split(".")[0] not in self.local | st.env.keys():
+            if own in self.m.functions:
+                return self.by_name(self.m.functions[own], x, want, known, st)
+            if own in ("len", "abs", "str", "min", "max"):
+                self.builtin(x, own, st)
+                names = [f"x{i + 1}" for i in range(len(takes))]
+                call = ast.Call(ast.Name(own, ast.Load()), [ast.Name(n, ast.Load()) for n in names], [])
+                x = ast.copy_location(ast.Lambda(ast.arguments([], [ast.arg(n) for n in names], None, [], [], None, []), call), x)
+                for n in ast.walk(x):
+                    ast.copy_location(n, x)
+        if not isinstance(x, ast.Lambda):
+            raise Unsupported(x, f"{name} needs a function here: a lambda, or the name of a function with a contract: {ast.unparse(x)}")
+        a = x.args
+        if a.vararg or a.kwarg or a.kwonlyargs or a.posonlyargs or a.defaults or len(a.args) != len(takes):
+            raise Unsupported(x, f"this lambda must take {len(takes)} value{'s' if len(takes) > 1 else ''}: {ast.unparse(x)}")
+        ts = [swap(t, known) for t in takes]
+        if any(set(self.variables(t)) - set(known) for t in takes):
+            raise Unsupported(x, f"what this lambda takes is not clear from the other arguments: {ast.unparse(x)}")
+        inside = {p.arg for p in a.args}
+        if g.modifies or g.waits:
+            for n in ast.walk(x.body):
+                if isinstance(n, ast.Name) and n.id not in inside and n.id in st.env and changeable(st.env[n.id].t):
+                    raise Unsupported(x, f"{name} {'waits for others' if g.waits else 'changes something'}, and this lambda uses `{n.id}`, which can change")
+        end, xs = st.fork(), [z3.Const(self.names(p.arg), sort(t)) for p, t in zip(a.args, ts)]
+        end.env |= {p.arg: V(t, v) for p, t, v in zip(a.args, ts, xs)}
+        end.old = None
+        # Like in all(...), nothing can be called or changed, and it must not fail, even inside `try`.
+        self.pure += 1
+        try:
+            to = swap(gives, known)
+            v = self.ev(x.body, end, None if set(self.variables(gives)) - set(known) else to)
+            learn(gives, v.t, known)
+            to = swap(gives, known)
+            answer = self.plain(x.body, to, end) if v.t != to else self.look(v, end)
+        finally:
+            self.pure -= 1
+        if changeable(to) or to == NONE:
+            raise Unsupported(x, f"this lambda gives back a {to}, which is not supported: {ast.unparse(x)}")
+        return V(Type("call", (*ts, to)), z3.Lambda(xs, answer))
+
+    def by_name(self, k: Function, x: ast.expr, want: Type, known: Known, st: State) -> Value:
+        *takes, gives = want.args
+        what, a = ast.unparse(x), k.node.args
+        if k.waits:
+            raise Unsupported(x, f"`{what}` is async, so it cannot be given as {want}")
+        if k.names or a.kwonlyargs or len(k.params) != len(takes) or any(t.kind == "call" or changeable(t) for t in [*k.params.values(), k.ret]) or k.ret == NONE:
+            raise Unsupported(x, f"`{what}` cannot be given as {want}: it must take {len(takes)} value{'s' if len(takes) > 1 else ''}, and neither they nor its result can be None or something that can change")
+        for t, own in zip(want.args, [*k.params.values(), k.ret]):
+            learn(t, own, known)
+        t = Type("call", (*k.params.values(), k.ret))
+        if t != Type("call", tuple(swap(w, known) for w in want.args)):
+            raise Unsupported(x, f"expected {Type('call', tuple(swap(w, known) for w in want.args))}, found {t}: {what}")
+        if not k.home.library:
+            self.passed.add(k)
+        f = z3.Const(self.names(k.name), sort(t))
+        xs = [z3.Const(self.names(n), sort(p)) for n, p in k.params.items()]
+        given: dict[str, Value] = {n: V(p, v) for (n, p), v in zip(k.params.items(), xs)}
+        end = st.fork()
+        end.env, end.old = given, None
+        start = len(end.facts)
+        self.pure += 1
+        try:
+            with self.reading(k, x):
+                for r in k.requires:
+                    with self.silently():
+                        claim = self.contract(r, end)
+                    self.prove("requires", f"{ast.unparse(r)}, needed by {what} for every value it could get", x, claim, end)
+                for error, r in k.raises:
+                    with self.silently():
+                        when = self.contract(r, end)
+                    self.prove("raises", f"{what} does not raise {error} for any value it could get: {ast.unparse(r)}", x, z3.Not(when), end)
+                end.old = dict(end.heap)
+                answer = z3.Select(f, *xs)
+                with self.silently():
+                    for p in k.ensures:
+                        end.facts.append(self.promise(p, V(k.ret, answer), given, end))
+        finally:
+            self.pure -= 1
+        if new := end.facts[start:]:
+            st.facts.append(z3.ForAll(xs, z3.And(*new), patterns=[answer]))
+        st.abstract = True
+        return V(t, f)
+
+
+def uses(f: Function) -> set[Function]:
+    """The functions that this one names, and every method with a name that it uses, since the class is not known yet."""
+    called = {n.attr for n in ast.walk(f.node) if isinstance(n, ast.Attribute)}
+    methods = {g for own in f.home.project.methods.values() for n, g in own.items() if n in called and isinstance(g, Function)}
+    return methods | {g for n in ast.walk(f.node) if isinstance(n, (ast.Name, ast.Attribute)) and (g := f.home.functions.get(dotted(n) or ""))}
+
+
+def reach(g: Function) -> set[Function]:
+    """The functions that this one can depend on, in any file."""
+    found, todo = {g}, [g]
+    while todo:
+        f = todo.pop()
+        more = uses(f) - found
+        found |= more
+        todo += more
+    return found
+
+
+def touched(g: Function) -> set[tuple[str, int]]:
+    """Which fields of its parameters a function changes. It leaves all others as they are, whether its contract says so or not."""
+    known = g.home.project.touched
+    if g not in known:
+        some = [f for f in reach(g) if f not in known and any(f.params[n].kind == "object" for n in f.modifies)]
+        known |= {f: set() for f in [g, *some]}
+        changed = True
+        while changed:
+            changed = False
+            for f in some:
+                r = Run(f, Report(f.name, 0), 1000, dry=True).go()
+                new = {(n, i) for n in f.modifies for i in range(len(f.params[n].fields))} if r.report.status == "unsupported" else r.touched
+                if not new <= known[f]:
+                    known[f] = known[f] | new
+                    changed = True
+    return known[g]
+
+
+def compares(g: Function) -> bool:
+    """Whether a generic function looks at which of the values it knows nothing about are equal."""
+    known = g.home.project.compares
+    if g not in known:
+        some = [f for f in reach(g) if f.names and f not in known]
+        known |= dict.fromkeys(some, False)
+        changed = True
+        while changed:
+            changed = False
+            for f in some:
+                if not known[f] and ((r := Run(f, Report(f.name, 0), 1000, dry=True).go()).compares or r.report.status == "unsupported"):
+                    known[f] = changed = True
+    return known[g]
+
+
 def makes_new(g: Function) -> bool:
     """Whether what a function returns is always made by it, so that nobody else has it."""
     if not changeable(g.ret):
         return True
     known = g.home.project.makes_new
     if g not in known:
-        # Those it can depend on, in any file.
-        found, todo = {g}, [g]
-        while todo:
-            f = todo.pop()
-            more = {h for n in ast.walk(f.node) if isinstance(n, (ast.Name, ast.Attribute)) and (h := f.home.functions.get(dotted(n) or ""))} - found
-            found |= more
-            todo += more
+        found = reach(g)
         # Take it for granted at first, so that recursion works, and give up on those that turn out not to.
         unsure = [f for f in found if changeable(f.ret) and f not in f.home.project.makes_new]
         for f in unsure:
@@ -782,7 +1129,7 @@ def makes_new(g: Function) -> bool:
             changed = False
             for f in unsure:
                 new = f.home.project.makes_new
-                if new[f] and not Run(f, Report(f.node.name, 0), 1000, dry=True).go().new:
+                if new[f] and not Run(f, Report(f.name, 0), 1000, dry=True).go().new:
                     new[f] = False
                     changed = True
     return known[g]
@@ -810,26 +1157,37 @@ def prove(m: Module, timeout: int, only: set[str] | None = None) -> list[Report]
         if f not in runs:
             runs[f] = Run(f, report(f), timeout).go()
         if only is None:
-            todo += sorted(runs[f].calls, key=lambda g: (str(g.home.path), g.node.lineno))
+            todo += sorted(runs[f].calls | runs[f].passed, key=lambda g: (str(g.home.path), g.node.lineno))
     if only is not None:
         return [r for n, r in m.reports.items() if n in only]
     # A proof that used another function's promise counts only if that promise is proved.
     proved = {f for f in needed if report(f).status == "verified"}
     trusted = set(proved)
-    while weak := {f for f in trusted if not runs[f].calls <= trusted}:
+    # One that is given to another function must always end, since its promise is relied on for values it is never called with.
+    while weak := {f for f in trusted if not runs[f].calls <= trusted or not runs[f].passed <= endings(trusted, runs)}:
         trusted -= weak
-    # Start with functions that end by themselves, then add those that only call such functions.
-    ending: set[Function] = set()
-    while more := {f for f in trusted - ending if runs[f].loops_end and all(c in ending or (c is f and f.decreases is not None) for c in runs[f].calls)}:
-        ending |= more
+    ending = endings(trusted, runs)
     for f in ending:
         report(f).terminates = True
     for f in proved - trusted:
-        weak_ones = sorted(c.node.name + ("" if c.home is f.home or not c.home.path else f" in {c.home.path.name}") for c in runs[f].calls - trusted)
+        def listed(some: set[Function], home: Module = f.home) -> str:
+            return ", ".join(sorted(c.name + ("" if c.home is home or not c.home.path else f" in {c.home.path.name}") for c in some))
+
         report(f).status = "conditional"
-        report(f).message = "it relies on " + ", ".join(weak_ones) + ", which is not proved"
+        if endless := (runs[f].passed & proved) - ending:
+            report(f).message = f"it gives {listed(endless)} to another function, which is not proved to always end"
+        else:
+            report(f).message = f"it relies on {listed((runs[f].calls | runs[f].passed) - trusted)}, which is not proved"
     return sorted([*m.reports.values(), *m.misplaced], key=lambda r: r.line)
 
 
+def endings(trusted: set[Function], runs: Mapping[Function, Run | Done]) -> set[Function]:
+    """Those that end by themselves, and then those that only use such functions."""
+    ending: set[Function] = set()
+    while more := {f for f in trusted - ending if runs[f].loops_end and runs[f].passed <= ending and all(c in ending or (c is f and f.decreases is not None) for c in runs[f].calls)}:
+        ending |= more
+    return ending
+
+
 def report(f: Function) -> Report:
-    return f.home.reports[f.node.name]
+    return f.home.reports[f.name]

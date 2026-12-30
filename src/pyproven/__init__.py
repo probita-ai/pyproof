@@ -1,7 +1,9 @@
-"""Contracts for Python functions. They do nothing when the program runs; `pyproven check` proves them."""
+"""Contracts for Python functions. `pyproven check` proves them. When the program runs they do nothing, unless `requires` is told to."""
 
 from collections.abc import Callable
 from typing import TypeVar
+
+from . import runtime
 
 __all__ = ["decreases", "ensures", "invariant", "modifies", "old", "raises", "requires"]
 
@@ -10,6 +12,8 @@ T = TypeVar("T")
 
 def requires(condition: bool) -> None:
     """What callers must make sure of. Write it at the top of the function."""
+    if runtime.checking and not condition:
+        raise runtime.broken()
 
 
 def ensures(promise: Callable[..., bool]) -> None:

@@ -10,10 +10,12 @@ from dataclasses import dataclass
 import z3
 
 from .module import BUILTINS, CONTRACTS, Function, Unsupported, dotted
-from .types import BOOL, FLOAT, INT, KEYS, NONE, STR, Type, changeable, facts, has_float, is_nothing, make, part, payload, size, some, nothing, sort, text
+from .types import BOOL, CHANGING, FLOAT, INT, NONE, STR, Type, can_be_key, changeable, facts, has_float, is_nothing, make, part, payload, size, some, nothing, sort, text
 from .values import NOTHING, NeedsTracking, Ref, State, V, Value, Values
 
 ROUND = z3.RNE()
+# A place in something: which one of a list or dict, or the number of a field.
+Step = tuple[Type, z3.ExprRef | int]
 
 
 def at_least(a: z3.ArithRef, b: z3.ArithRef) -> z3.ArithRef:
@@ -32,7 +34,9 @@ class Span:
     item: str | None = None
     get: Callable[[z3.ArithRef], V] | None = None
     # The list it goes through, which must stay as it is.
-    source: int | None = None
+    source: tuple[int, int | None] | None = None
+    # Whether it may be a part of something else, and it is not known what.
+    loose: bool = False
     # With `for k, v in d.items()`, the second variable.
     also: str | None = None
     get_also: Callable[[z3.ArithRef], V] | None = None
@@ -54,12 +58,16 @@ class Expressions(Values):
             raise Unsupported(at, f"a contract, all(...) or any(...) cannot {what}")
 
     @contextmanager
-    def reading(self, g: Function) -> Iterator[None]:
+    def reading(self, g: Function, at: ast.AST) -> Iterator[None]:
         """Read a contract of another function, where names mean what they mean there."""
         before = self.m, self.local
         self.m, self.local = g.home, g.local
         try:
             yield
+        except Unsupported as e:
+            if g.home is not self.f.home and g.home.path:
+                raise Unsupported(at, f"{e} (in line {e.line} of {g.home.path.name})") from None
+            raise
         finally:
             self.m, self.local = before
 
@@ -73,6 +81,8 @@ class Expressions(Values):
         if isinstance(x, ast.BoolOp):
             return self.both(x.op, x.values, st)
         v = self.ev(x, st, BOOL)
+        if v.t.kind == "var" or (v.t.kind == "optional" and v.t.args[0].kind == "var"):
+            raise Unsupported(x, f"whether a value of any type counts as true is not known: {ast.unparse(x)}")
         return self.holds(v.t, self.look(v, st))
 
     def holds(self, t: Type, e: z3.ExprRef) -> z3.BoolRef:
@@ -93,6 +103,14 @@ class Expressions(Values):
 
     def ev(self, e: ast.expr, st: State, hint: Type | None = None) -> Value:
         """`hint` is the type that is wanted, which an empty list or a None needs."""
+        before = self.views
+        v = self.given(e, st, hint)
+        # What was looked at on the way is let go again, unless the value itself has something in it that can still change:
+        # it is taken as it is now, and Python would see the change. A name is looked up again when it is used.
+        self.views = before + (isinstance(v, V) and v.inner and changeable(v.t))
+        return v
+
+    def given(self, e: ast.expr, st: State, hint: Type | None) -> Value:
         if self.returning and not isinstance(e, (ast.Tuple, ast.List, ast.Set, ast.Dict, ast.IfExp, ast.ListComp)):
             # What is worked out on the way to a result is not itself the result, so the usual care is needed.
             self.returning, self.lending = False, e
@@ -120,6 +138,8 @@ class Expressions(Values):
                 return V(STR, self.joined(e, st))
             case ast.Name(id=name):
                 if name in st.env:
+                    if st.env[name].t.kind == "call":
+                        raise Unsupported(e, f"`{name}` is a function, which can only be called or given to another function")
                     return st.env[name]
                 if name in st.errors:
                     raise Unsupported(e, f"`{name}` is an error, which can only be used in the message of another one, as in f\"...{{{name}}}\" or str({name})")
@@ -150,16 +170,20 @@ class Expressions(Values):
                 if name := self.elsewhere(e, st):
                     raise Unsupported(e, f"`{name}` cannot be used: {self.m.unknown.get(name, 'functions and classes can only be called')}")
                 v = self.ev(e.value, st)
-                if v.t.kind == "record" and e.attr in v.t.fields:
-                    i = v.t.fields.index(e.attr)
-                    return V(v.t.args[i], part(v.t, self.look(v, st), i))
-                raise Unsupported(e, f"{v.t} has no field `{e.attr}` that is known here")
+                if v.t.kind == "optional" and v.t.args[0].fields:
+                    v = self.fit(v, v.t.args[0], e.value, st)
+                if e.attr not in v.t.fields:
+                    raise Unsupported(e, f"{v.t} has no field `{e.attr}` that is known here")
+                i = v.t.fields.index(e.attr)
+                return V(v.t.args[i], part(v.t, self.look(v, st), i), changeable(v.t.args[i]))
             case ast.Subscript():
-                return self.subscript(e, st)
+                return self.taken(e, st)
             case ast.List() | ast.Set() | ast.Dict() | ast.Tuple():
                 return self.display(e, st, hint)
             case ast.ListComp():
                 return self.mapped(e, st)
+            case ast.Await():
+                return self.wait(e, st)
             case ast.Call(func=ast.Name(id=name)):
                 return self.call(name, e, st, hint)
             case ast.Call(func=ast.Attribute()):
@@ -206,7 +230,100 @@ class Expressions(Values):
             return otherwise
         return z3.If(v < 0, at_least(v + n, z3.IntVal(0)), z3.If(v > n, n, v))
 
-    def subscript(self, e: ast.Subscript, st: State) -> Value:
+    def path(self, x: ast.expr, st: State) -> tuple[Ref, list[Step], Type] | None:
+        """For `grid[i]` or `shop.stock`: what has a name, the places to go through from there, and what is at the end."""
+        if isinstance(x, ast.Attribute):
+            found = self.path(x.value, st)
+            if not found or found[2].kind != "object" or x.attr not in found[2].fields:
+                return None
+            root, steps, t = found
+            i = t.fields.index(x.attr)
+            return root, [*steps, (t, i)], t.args[i]
+        if not isinstance(x, ast.Subscript) or isinstance(x.slice, ast.Slice):
+            v = self.ev(x, st) if isinstance(x, ast.Name) else None
+            return (v, [], v.t) if isinstance(v, Ref) else None
+        found = self.path(x.value, st)
+        if not found or found[2].kind not in ("list", "dict"):
+            return None
+        root, steps, t = found
+        before = self.look(root, st)
+        k = self.plain(x.slice, INT if t.kind == "list" else t.args[0], st)
+        if steps and not self.look(root, st).eq(before):
+            raise Unsupported(x, f"the place `{ast.unparse(x.slice)}` changes `{ast.unparse(x.value)}` as well; work it out first")
+        now = self.inside(self.look(root, st), steps)
+        if t.kind == "list":
+            k = self.place(x, k, t, size(t, now), st)
+        else:
+            self.prove("key", f"{ast.unparse(x.slice)} is in {ast.unparse(x.value)}", x, part(t, now, 0)[k], st)
+        return root, [*steps, (t, k)], t.args[-1]
+
+    def inside(self, e: z3.ExprRef, steps: list[Step]) -> z3.ExprRef:
+        for t, k in steps:
+            e = part(t, e, k) if isinstance(k, int) else part(t, e, 0 if t.kind == "list" else 1)[k]
+        return e
+
+    def rebuilt(self, e: z3.ExprRef, steps: list[Step], new: z3.ExprRef) -> z3.ExprRef:
+        """The outer list with another one in this place."""
+        if not steps:
+            return new
+        (t, k), *rest = steps
+        if isinstance(k, int):
+            parts = [part(t, e, i) for i in range(len(t.args))]
+            parts[k] = self.rebuilt(parts[k], rest, new)
+            return make(t, *parts)
+        items = part(t, e, 0 if t.kind == "list" else 1)
+        items = z3.Store(items, k, self.rebuilt(items[k], rest, new))
+        return make(t, items, size(t, e)) if t.kind == "list" else make(t, part(t, e, 0), items, size(t, e))
+
+    @contextmanager
+    def within(self, x: ast.expr, at: ast.AST, st: State) -> Iterator[Ref]:
+        """An inner list, dict or set such as `grid[i]`, to be changed as if it had a name of its own.
+
+        Where lists can change, nothing puts one into two places, so no other name sees this.
+        """
+        self.code(at, "change anything")
+        found = self.path(x, st)
+        if not found or found[2].kind not in CHANGING:
+            raise Unsupported(at, f"this can only change something that has a name, or that is in a list, dict or object with a name: {ast.unparse(at)}")
+        root, steps, t = found
+        self.held(root, at, self.field(steps))
+        before = self.look(root, st)
+        was = self.inside(before, steps)
+        inner = self.keep(t, was, st)
+        self.part_of[inner.id], self.part_in[inner.id] = root.id, self.field(steps)
+        yield inner
+        new = st.heap.pop(inner.id)
+        if not self.look(root, st).eq(before):
+            raise Unsupported(at, f"the values used here change `{ast.unparse(x)}` as well; work them out first")
+        if not new.eq(was) or inner.id in self.swapped:
+            self.write(root, self.rebuilt(before, steps, new), at, st)
+
+    def field(self, steps: list[Step]) -> int | None:
+        return k if steps and isinstance(k := steps[0][1], int) else None
+
+    def once(self, place: ast.expr, at: ast.AST) -> None:
+        """A place that is looked at twice here, though Python works it out once, must not do anything else."""
+        if any(isinstance(n, (ast.Call, ast.Await)) and not (isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in ("len", "abs", "min", "max")) for n in ast.walk(place)):
+            raise Unsupported(at, f"work out the place first: {ast.unparse(at)}")
+
+    def held(self, root: Ref, at: ast.AST, field: int | None = None) -> None:
+        """What is inside this is about to change, so nothing may still be holding a part of it as it was."""
+        if self.views:
+            raise Unsupported(at, f"this changes a list, dict or set that this statement may also use as it was; do it in a statement of its own: {ast.unparse(at)}")
+        if any(i == -1 or (i == root.id and (field is None or f is None or f == field)) for i, f in self.going):
+            raise Unsupported(at, "this changes the list, dict or set that the loop goes through")
+
+    def root(self, x: ast.expr, st: State) -> tuple[int, int | None] | None:
+        """Which list or object with a name this is a part of, and of which field if it is an object."""
+        last = x
+        while isinstance(x, ast.Attribute) or (isinstance(x, ast.Subscript) and not isinstance(x.slice, ast.Slice)):
+            last, x = x, x.value
+        v = st.env.get(x.id) if isinstance(x, ast.Name) else None
+        if not isinstance(v, Ref):
+            return None
+        return v.id, v.t.fields.index(last.attr) if isinstance(last, ast.Attribute) and last.attr in v.t.fields else None
+
+    def taken(self, e: ast.Subscript, st: State) -> Value:
         v = self.ev(e.value, st)
         if v.t.kind == "optional":
             v = self.fit(v, v.t.args[0], e.value, st)
@@ -279,7 +396,7 @@ class Expressions(Values):
                 pairs.append((self.look(self.fit(a, k, x, st), st), b.e))
             if k is None or w is None:
                 raise Unsupported(e, "give this empty dict a type, as in `d: dict[str, int] = {}`")
-            if k not in KEYS or w == NONE:
+            if not can_be_key(k) or w == NONE:
                 raise Unsupported(e, f"a dict from {k} to {w} is not supported")
             t = Type("dict", (k, w))
             now = make(t, z3.K(sort(k), z3.BoolVal(False)), self.any_array(k, w), z3.IntVal(0))
@@ -297,7 +414,7 @@ class Expressions(Values):
             items.append(w.e)
         if want is None:
             raise Unsupported(e, "give this empty list a type, as in `out: list[int] = []`")
-        if want == NONE or (kind == "set" and want not in KEYS):
+        if want == NONE or (kind == "set" and not can_be_key(want)):
             raise Unsupported(e, f"a {kind} of {want} is not supported")
         t = Type(kind, (want,))
         if kind == "set":
@@ -380,7 +497,8 @@ class Expressions(Values):
         t = order.t
         key = lambda i: part(t, order.e, 0)[i]  # noqa: E731
         value = lambda i: V(v.t.args[1], part(v.t, now, 1)[key(i)], changeable(v.t.args[1]))  # noqa: E731
-        s = Span(z3.IntVal(0), size(t, order.e), None, ids[0], value if what == "values" else lambda i: V(t.args[0], key(i)), v.id if isinstance(v, Ref) else None)
+        s = Span(z3.IntVal(0), size(t, order.e), None, ids[0], value if what == "values" else lambda i: V(t.args[0], key(i)), self.root(x, st))
+        s.loose = s.source is None and (changeable(v.t.args[1]) or (isinstance(v, V) and v.inner))
         if what == "items":
             s.also, s.get_also = ids[1], value
         return s
@@ -407,11 +525,16 @@ class Expressions(Values):
         v = self.ev(x, st)
         if v.t.kind in ("dict", "set"):
             order = self.ordered(v, x, st)
-            return Span(z3.IntVal(0), size(order.t, order.e), None, name, lambda i: self.item(order.t, order.e, i), v.id if isinstance(v, Ref) else None)
+            s = Span(z3.IntVal(0), size(order.t, order.e), None, name, lambda i: self.item(order.t, order.e, i), self.root(x, st))
+            s.loose = s.source is None and isinstance(v, V) and v.inner
+            return s
         if v.t != STR and v.t.kind != "list":
             raise Unsupported(x, f"going through a {v.t} is not supported here")
         now = self.look(v, st)
-        return Span(z3.IntVal(0), size(v.t, now), None, name, lambda i: self.item(v.t, now, i), v.id if isinstance(v, Ref) else None)
+        s = Span(z3.IntVal(0), size(v.t, now), None, name, lambda i: self.item(v.t, now, i), self.root(x, st))
+        # The items of `grid[1:]` are lists that `grid` has too, and `grid[1:][0]` is one of them.
+        s.loose = s.source is None and isinstance(v, V) and v.inner
+        return s
 
     def quantified(self, every: bool, x: ast.expr, st: State) -> z3.BoolRef:
         if not isinstance(x, ast.GeneratorExp):
@@ -586,6 +709,8 @@ class Expressions(Values):
     def call(self, name: str, e: ast.Call, st: State, hint: Type | None) -> Value:
         if name in CONTRACTS:
             raise Unsupported(e, f"{name}(...) must be a statement of its own")
+        if name in st.env and (v := st.env[name]).t.kind == "call":
+            return self.ask(v, e, st)
         if name in self.local or name in st.env:
             raise Unsupported(e, f"`{name}` is a variable here")
         if name == "old":
@@ -601,6 +726,74 @@ class Expressions(Values):
         self.code(e, f"call `{name}`")
         return self.apply(name, g, e, st)
 
+    def ask(self, f: Value, e: ast.Call, st: State) -> V:
+        """Call a function that was given as an argument. All that is known of it is that it gives an answer for every value."""
+        *takes, gives = f.t.args
+        if e.keywords or len(e.args) != len(takes) or any(isinstance(x, ast.Starred) for x in e.args):
+            raise Unsupported(e, f"this function takes {len(takes)} value{'s' if len(takes) > 1 else ''}, by place: {ast.unparse(e)}")
+        return V(gives, z3.Select(self.look(f, st), *[self.plain(x, t, st) for x, t in zip(e.args, takes)]))
+
+    def from_asyncio(self, x: ast.expr, name: str, st: State) -> bool:
+        """Whether this calls `asyncio.sleep` or the like."""
+        if any(isinstance(n, ast.Attribute) and not isinstance(n.ctx, ast.Load) and isinstance(n.value, ast.Name) and n.value.id == "asyncio" for n in ast.walk(self.m.tree)):
+            return False
+        return isinstance(x, ast.Call) and ast.unparse(x.func) == f"asyncio.{name}" and "asyncio" not in self.local | st.env.keys() and self.m.bound["asyncio"] == 1 and any(isinstance(s, ast.Import) and any(a.name == "asyncio" and not a.asname for a in s.names) for s in self.m.tree.body)
+
+    # The calls that are waited for.
+    waiting: tuple[ast.expr, ...] = ()
+
+    def wait(self, e: ast.Await, st: State) -> Value:
+        """`await`. Nothing that this function knows changes in the meantime, since async functions share nothing that can."""
+        self.code(e, "wait for anything")
+        x = e.value
+        if self.from_asyncio(x, "sleep", st):
+            assert isinstance(x, ast.Call)
+            if len(x.args) != 1 or x.keywords:
+                raise Unsupported(e, "asyncio.sleep takes one number here")
+            v = self.number(x.args[0], st)
+            limit = 366 * 24 * 60 * 60
+            self.prove("requires", f"asyncio.sleep gets a number that is at most a year: {ast.unparse(x.args[0])}", e, z3.fpLEQ(v.e, z3.FPVal(limit, z3.Float64())) if v.t == FLOAT else v.e <= limit, st)
+            return NOTHING
+        if self.from_asyncio(x, "gather", st):
+            vs = self.gathered(e, st)
+            if len({v.t for v in vs}) != 1 or vs[0].t == NONE:
+                raise Unsupported(e, "take the results of asyncio.gather apart, as in `a, b = await asyncio.gather(...)`, since they are not of one type")
+            t = Type("list", (vs[0].t,))
+            items = self.any_array(INT, vs[0].t)
+            inside = False
+            for i, v in enumerate(vs):
+                w = self.placed(v, e, st)
+                items, inside = z3.Store(items, i, w.e), inside or w.inner
+            return V(t, make(t, items, z3.IntVal(len(vs))), inside)
+        return self.waited(x, e, st)
+
+    def waited(self, x: ast.expr, at: ast.AST, st: State) -> Value:
+        if not isinstance(x, ast.Call):
+            raise Unsupported(at, f"only calls of async functions with a contract can be waited for, and asyncio.sleep and asyncio.gather: {ast.unparse(at)}")
+        before, self.waiting = self.waiting, (*self.waiting, x)
+        try:
+            v = self.ev(x, st)
+        finally:
+            self.waiting = before
+        if x not in self.found_waiting:
+            raise Unsupported(at, f"this is not a call of an async function with a contract: {ast.unparse(x)}")
+        return v
+
+    def gathered(self, e: ast.Await, st: State) -> list[Value]:
+        """The results of tasks that run at the same time. Whichever goes first, they cannot see each other."""
+        x = e.value
+        assert isinstance(x, ast.Call)
+        if x.keywords or not x.args:
+            raise Unsupported(e, "asyncio.gather takes one or more calls here, and nothing else")
+        self.together = True
+        try:
+            return [self.waited(a, e, st) for a in x.args]
+        finally:
+            self.together = False
+
+    # Set while going through what `asyncio.gather` gets.
+    together = False
+
     def elsewhere(self, e: ast.Attribute, st: State) -> str | None:
         """The name of something in another file, such as `prices.total`, unless `prices` is a variable here."""
         name = dotted(e)
@@ -608,7 +801,7 @@ class Expressions(Values):
             return None
         return name if name in self.m.functions or name in self.m.records or name in self.m.unknown else None
 
-    def apply(self, name: str, g: Function, e: ast.Call, st: State) -> Value:
+    def apply(self, name: str, g: Function, e: ast.Call, st: State, this: ast.expr | None = None) -> Value:
         raise NotImplementedError
 
     def before(self, e: ast.Call, st: State, hint: Type | None) -> Value:
@@ -649,13 +842,17 @@ class Expressions(Values):
     def construct(self, t: Type, defaults: dict[str, ast.expr], e: ast.Call, st: State) -> Value:
         given = self.arguments(list(t.fields), len(t.fields), set(), e, t.name)
         wants = dict(zip(t.fields, t.args))
-        values = {f: self.plain(x, wants[f], st) for f, x in given.items()}
+        values, inside = {}, False
+        for f, x in given.items():
+            v = self.placed(self.fit(self.ev(x, st, wants[f]), wants[f], x, st), x, st)
+            values[f] = v.e
+            inside |= v.inner
         for f, want in wants.items():
             if f not in values:
                 if f not in defaults:
                     raise Unsupported(e, f"{t.name} also needs {f}")
                 values[f] = self.plain(defaults[f], want, st)
-        return V(t, make(t, *[values[f] for f in t.fields]))
+        return V(t, make(t, *[values[f] for f in t.fields]), inside)
 
     def built_in(self, name: str, e: ast.Call, st: State, hint: Type | None) -> Value:
         self.builtin(e, name, st)
@@ -703,12 +900,58 @@ class Expressions(Values):
 
     # ---- methods ----
 
+    def kind_at(self, x: ast.expr, st: State) -> Type | None:
+        """The type of what is in a place such as `d[k]` or `shop.stock`."""
+        if isinstance(x, ast.Name):
+            return st.env[x.id].t if x.id in st.env else None
+        t = self.kind_at(x.value, st) if isinstance(x, (ast.Subscript, ast.Attribute)) else None
+        if t and isinstance(x, ast.Attribute):
+            return t.args[t.fields.index(x.attr)] if x.attr in t.fields else None
+        return t.args[-1] if t and t.kind in ("list", "dict") else None
+
+    def own_method(self, e: ast.Call, f: ast.Attribute, v: Value, views: int, st: State) -> Value:
+        """Call a method that a class has itself."""
+        g = self.m.project.methods.get(v.t, {}).get(f.attr)
+        if not isinstance(g, Function):
+            raise Unsupported(e, f"`{v.t}.{f.attr}` cannot be used: {g}" if g else f"`{v.t}.{f.attr}` has no contract that is known here")
+        self.code(e, f"call `{g.name}`")
+        # The object has been worked out, and stands under the name that it is written as.
+        name = ast.unparse(f.value)
+        this, before = ast.copy_location(ast.Name(name, ast.Load()), f.value), st.env.get(name)
+        try:
+            if isinstance(v, V) and v.inner and next(iter(g.params)) in g.modifies:
+                if g.raises:
+                    raise Unsupported(e, f"{g.name} changes `{name}` and can raise an error, so `{name}` needs to be a variable or parameter here")
+                self.once(f.value, e)
+                # The object itself is not held any more, but what was looked at before it still is.
+                self.views = views
+                with self.within(f.value, e, st) as inner:
+                    st.env[name] = inner
+                    return self.apply(g.name, g, e, st, this)
+            st.env[name] = v
+            return self.apply(g.name, g, e, st, this)
+        finally:
+            if before is None:
+                st.env.pop(name, None)
+            else:
+                st.env[name] = before
+
     def method(self, e: ast.Call, f: ast.Attribute, st: State) -> Value:
+        views = self.views
+        if (found := self.kind_at(f.value, st)) and found.fields:
+            return self.own_method(e, f, self.ev(f.value, st), views, st)
         if e.keywords or any(isinstance(a, ast.Starred) for a in e.args):
             raise Unsupported(e, f"this call is not supported: {ast.unparse(e)}")
+        if isinstance(f.value, (ast.Subscript, ast.Attribute)) and f.attr in {n for _, n in CHANGES} and (found := self.kind_at(f.value, st)) and found.kind not in ("record", "object"):
+            with self.within(f.value, e, st) as inner:
+                if (inner.t.kind, f.attr) not in CHANGES:
+                    raise Unsupported(e, f"`.{f.attr}` is not supported on {inner.t}: {ast.unparse(e)}")
+                return self.changing(e, inner, f.attr, e.args, st)
         v = self.ev(f.value, st)
         if v.t.kind == "optional":
             v = self.fit(v, v.t.args[0], f.value, st)
+        if v.t.fields:
+            return self.own_method(e, f, v, views, st)
         t, name, args = v.t, f.attr, e.args
         if t == STR and len(args) == 1 and name in ("startswith", "endswith", "find", "removeprefix", "removesuffix"):
             x = self.plain(args[0], STR, st)

@@ -6,6 +6,7 @@ What is left past the end of a list or under a missing key means nothing, so val
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from functools import lru_cache
@@ -24,8 +25,10 @@ class Type:
 
     def __str__(self) -> str:
         match self.kind:
-            case "record":
+            case "record" | "object" | "var":
                 return self.name
+            case "call":
+                return f"Callable[[{', '.join(map(str, self.args[:-1]))}], {self.args[-1]}]"
             case "optional":
                 return f"{self.args[0]} | None"
             case "list" | "set" | "dict" | "tuple":
@@ -36,15 +39,53 @@ class Type:
 INT, BOOL, STR, FLOAT, NONE = (Type(k) for k in ("int", "bool", "str", "float", "None"))
 PLAIN = (INT, BOOL, STR, FLOAT)
 KEYS = (INT, BOOL, STR)
+# What has an identity, so that every name for it sees its changes. An "object" is of a class whose fields can change, and a
+# "record" of one whose fields cannot.
+CHANGING = ("list", "dict", "set", "object")
 
 
 def changeable(t: Type) -> bool:
     """Whether a value of this type is, or holds, something that can change."""
-    return t.kind in ("list", "dict", "set") or any(map(changeable, t.args))
+    return t.kind in CHANGING or any(map(changeable, t.args))
 
 
 def has_float(t: Type) -> bool:
     return t == FLOAT or any(map(has_float, t.args))
+
+
+def has_var(t: Type) -> bool:
+    """Whether this says something about a type that is not known, such as the `T` of a generic function."""
+    return t.kind == "var" or any(map(has_var, t.args))
+
+
+def can_be_key(t: Type) -> bool:
+    return t in KEYS or t.kind == "var"
+
+
+def var_as_key(t: Type) -> bool:
+    return (t.kind in ("dict", "set") and has_var(t.args[0])) or any(map(var_as_key, t.args))
+
+
+Known = dict[Type, Type]
+
+
+def swap(t: Type, known: Known) -> Type:
+    """The type with what is known put in for its variables."""
+    return known.get(t, t) if t.kind == "var" else Type(t.kind, tuple(swap(a, known) for a in t.args), t.name, t.fields, t.home) if has_var(t) else t
+
+
+def learn(want: Type, got: Type, known: Known) -> None:
+    """What the variables in `want` must be for a value of type `got`. Whether all of it fits is not looked at."""
+    if want.kind == "var":
+        known.setdefault(want, got)
+    elif want.kind == "optional":
+        if got != NONE:
+            learn(want.args[0], got.args[0] if got.kind == "optional" else got, known)
+    elif got.kind == "optional":
+        learn(want, got.args[0], known)
+    elif want.kind == got.kind and len(want.args) == len(got.args):
+        for a, b in zip(want.args, got.args):
+            learn(a, b, known)
 
 
 @lru_cache(maxsize=None)
@@ -58,6 +99,10 @@ def sort(t: Type) -> z3.SortRef:
             return z3.StringSort()
         case "float":
             return z3.Float64()
+        case "var":
+            return z3.DeclareSort(f"{t.name}#{sort.cache_info().currsize}")
+        case "call":
+            return z3.ArraySort(*map(sort, t.args))
     d = z3.Datatype(f"{t}#{sort.cache_info().currsize}")
     if t.kind == "optional":
         d.declare("none")
@@ -114,7 +159,7 @@ def payload(t: Type, e: z3.ExprRef) -> z3.ExprRef:
 def choose(c: z3.BoolRef, t: Type, a: z3.ExprRef, b: z3.ExprRef) -> z3.ExprRef:
     if a.eq(b):
         return a
-    if t.kind in ("list", "dict", "set", "tuple", "record"):
+    if t.kind in ("list", "dict", "set", "tuple", "record", "object"):
         return make(t, *[z3.If(c, part(t, a, i), part(t, b, i)) for i in range(sort(t).constructor(0).arity())])
     return z3.If(c, a, b)
 
@@ -132,9 +177,9 @@ class Names:
 
 def fresh(name: str, t: Type, names: Names) -> z3.ExprRef:
     """Any value at all, to be used together with `facts`."""
-    if t.kind in ("list", "dict", "set", "tuple", "record"):
+    if t.kind in ("list", "dict", "set", "tuple", "record", "object"):
         d = sort(t).constructor(0)
-        parts = [fresh(f"{name}.{i}", a, names) for i, a in enumerate(t.args)] if t.kind in ("tuple", "record") else [z3.Const(names(f"{name}.{i}"), d.domain(i)) for i in range(d.arity())]
+        parts = [fresh(f"{name}.{i}", a, names) for i, a in enumerate(t.args)] if t.kind in ("tuple", "record", "object") else [z3.Const(names(f"{name}.{i}"), d.domain(i)) for i in range(d.arity())]
         return make(t, *parts)
     return z3.Const(names(name), sort(t))
 
@@ -159,7 +204,7 @@ def facts(t: Type, e: z3.ExprRef, names: Names) -> Iterator[z3.BoolRef]:
         case "optional":
             for f in facts(t.args[0], payload(t, e), names):
                 yield z3.Implies(z3.Not(is_nothing(t, e)), f)
-        case "tuple" | "record":
+        case "tuple" | "record" | "object":
             for i, a in enumerate(t.args):
                 yield from facts(a, part(t, e, i), names)
 
@@ -179,7 +224,7 @@ def equal(t: Type, a: z3.ExprRef, b: z3.ExprRef, names: Names) -> z3.BoolRef:
             return z3.And(part(t, a, 0) == part(t, b, 0), size(t, a) == size(t, b), z3.ForAll([k], z3.Implies(part(t, a, 0)[k], equal(t.args[1], part(t, a, 1)[k], part(t, b, 1)[k], names))))
         case "optional":
             return z3.And(is_nothing(t, a) == is_nothing(t, b), z3.Or(is_nothing(t, a), equal(t.args[0], payload(t, a), payload(t, b), names)))
-        case "tuple" | "record":
+        case "tuple" | "record" | "object":
             return z3.And(*[equal(x, part(t, a, i), part(t, b, i), names) for i, x in enumerate(t.args)])
     return a == b
 
@@ -231,11 +276,19 @@ def literal(model: z3.ModelRef, t: Type, e: z3.ExprRef) -> str:
         if z3.is_int_value(v) or z3.is_true(v) or z3.is_false(v):
             return str(v)
         raise Unclear
+    if t.kind == "var":
+        # Any values will do as long as different ones stay different.
+        found = re.search(r"!val!(\d+)$", str(model.eval(e, model_completion=True)))
+        if not found:
+            raise Unclear
+        return repr(f"{t.name.lower()}{found[1]}")
+    if t.kind == "call":
+        return table(model, t, e)
     if t.kind == "optional":
         return "None" if z3.is_true(model.eval(is_nothing(t, e), model_completion=True)) else literal(model, t.args[0], payload(t, e))
-    if t.kind in ("tuple", "record"):
+    if t.kind in ("tuple", "record", "object"):
         parts = [literal(model, a, part(t, e, i)) for i, a in enumerate(t.args)]
-        if t.kind == "record":
+        if t.kind != "tuple":
             return f"{t.name}({', '.join(f'{f}={p}' for f, p in zip(t.fields, parts))})"
         return f"({', '.join(parts)}{',' if len(parts) == 1 else ''})"
     n = int(literal(model, INT, size(t, e)))
@@ -253,3 +306,19 @@ def literal(model: z3.ModelRef, t: Type, e: z3.ExprRef) -> str:
     if t.kind == "set":
         return "{" + ", ".join(shown) + "}" if shown else "set()"
     return "{" + ", ".join(f"{s}: {literal(model, t.args[1], part(t, e, 1)[k])}" for s, k in shown.items()) + "}"
+
+
+def table(model: z3.ModelRef, t: Type, e: z3.ExprRef) -> str:
+    """A function, written as a lambda that looks its answer up."""
+    f, answers = model.eval(e, model_completion=True), {}
+    while z3.is_store(f):
+        *at, answer = f.children()[1:]
+        keys = [literal(model, a, x) for a, x in zip(t.args, at)]
+        answers.setdefault(keys[0] if len(keys) == 1 else f"({', '.join(keys)})", literal(model, t.args[-1], answer))
+        f = f.arg(0)
+    if not z3.is_const_array(f) or any("nan" in k for k in answers):
+        raise Unclear
+    names = [f"x{i}" for i in range(1, len(t.args))]
+    other = literal(model, t.args[-1], f.arg(0))
+    body = f"{{{', '.join(f'{k}: {v}' for k, v in answers.items())}}}.get({names[0] if len(names) == 1 else '(' + ', '.join(names) + ')'}, {other})" if answers else other
+    return f"lambda {', '.join(names)}: {body}"

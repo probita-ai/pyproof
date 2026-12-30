@@ -325,7 +325,7 @@ def no_finally(n: int) -> int:
     try:
         return n
     finally:
-        n = 3
+        return 3
 def no_bare(n: int) -> int:
     ensures(lambda r: r == n)
     try:
@@ -568,6 +568,159 @@ def use(d: dict[int, int]) -> int:
     subprocess.run([sys.executable, "-c", f"from pyproven.verify import check; check({code!r}, 500)"], check=True, timeout=30)
 
 
+def test_finally() -> None:
+    assert bad("""
+def ok_order(xs: list[int], d: dict[int, int], k: int) -> int:
+    modifies(xs)
+    ensures(lambda r: r == (d[k] if k in d else 0) and len(xs) == len(old(xs)) + 1)
+    try:
+        return d[k]
+    except KeyError:
+        return 0
+    finally:
+        xs.append(1)
+def ok_value_first(n: int) -> int:
+    ensures(lambda r: r == n)
+    try:
+        return n
+    finally:
+        n = 9
+def bad_ensures_same_list(d: dict[int, int]) -> list[int]:
+    ensures(lambda r: len(r) == 1)
+    xs = [1]
+    try:
+        return xs
+    finally:
+        xs.append(2)
+def ok_same_list(d: dict[int, int]) -> list[int]:
+    ensures(lambda r: len(r) == 2)
+    xs = [1]
+    try:
+        return xs
+    finally:
+        xs.append(2)
+def no_packed(n: int) -> tuple[list[int], int]:
+    ensures(lambda r: len(r[0]) == 1)
+    xs = [1]
+    try:
+        return xs, n
+    finally:
+        xs.append(2)
+def ok_raise(xs: list[int], n: int) -> int:
+    raises(ValueError, n < 0)
+    modifies(xs)
+    ensures(lambda r: r == n and len(xs) == len(old(xs)) + 1)
+    try:
+        if n < 0:
+            raise ValueError("below 0")
+    finally:
+        xs.append(n)
+    return n
+def bad_raises_hidden(n: int) -> int:
+    raises(ValueError, n < 0)
+    ensures(lambda r: r == n)
+    try:
+        if n < 0:
+            raise ValueError("below 0")
+    except ValueError:
+        pass
+    finally:
+        n += 0
+    return n
+def ok_outer(n: int) -> int:
+    ensures(lambda r: r == (12 if n < 0 else 1))
+    x = 0
+    try:
+        try:
+            x = ok_root(n)
+        finally:
+            x = 2
+    except ValueError:
+        return x + 10
+    return 1
+def ok_call(xs: list[int], n: int) -> int:
+    raises(ValueError, n < 0)
+    modifies(xs)
+    ensures(lambda r: r == n)
+    try:
+        return ok_root(n)
+    finally:
+        xs.clear()
+def bad_index_after(xs: list[int], n: int) -> int:
+    raises(ValueError, n < 0)
+    ensures(lambda r: r == n)
+    y = 0
+    try:
+        return ok_root(n)
+    finally:
+        y = xs[0]
+def bad_key_here(d: dict[int, int]) -> int:
+    ensures(lambda r: r == 2)
+    y = 0
+    try:
+        y = d[1]
+    finally:
+        y = 2
+    return y
+def ok_loop(xs: list[int]) -> int:
+    ensures(lambda r: r == len(xs))
+    n = 0
+    for i in range(len(xs)):
+        invariant(n == i)
+        try:
+            if xs[i] > 3:
+                continue
+            if xs[i] < 0:
+                pass
+        finally:
+            n += 1
+    return n
+def ok_break(xs: list[int]) -> int:
+    ensures(lambda r: 0 <= r <= 1)
+    n = 0
+    for x in xs:
+        invariant(n == 0)
+        try:
+            break
+        finally:
+            n += 1
+    return n
+def bad_raises_other(n: int) -> int:
+    raises(KeyError, n < 0)
+    ensures(lambda r: r == n)
+    try:
+        return ok_root(n)
+    finally:
+        if n < 0:
+            raise KeyError("n")
+def no_bare(n: int) -> int:
+    raises(ValueError, n < 0)
+    ensures(lambda r: r == n)
+    try:
+        return ok_root(n)
+    finally:
+        raise
+def no_name(n: int) -> int:
+    ensures(lambda r: r == n or r == 0)
+    m = 0
+    try:
+        return ok_root(n)
+    except ValueError as e:
+        return 0
+    finally:
+        m = len(str(e))
+def no_break(xs: list[int]) -> int:
+    raises(ValueError, len(xs) > 0)
+    ensures(lambda r: r == 0)
+    for x in xs:
+        try:
+            raise ValueError("x")
+        finally:
+            break
+    return 0
+""") == []
+
+
 CASES = """
 def f(xs: list[int], d: dict[int, int], a: int, b: int) -> tuple[int, int]:
     modifies(xs)
@@ -588,6 +741,9 @@ def f(xs: list[int], d: dict[int, int], a: int, b: int) -> tuple[int, int]:
     except (ValueError, ZeroDivisionError):
         xs.pop()
         t += 20
+    finally:
+        xs.append(b)
+        b = 100
     return t, len(xs)
 """
 
