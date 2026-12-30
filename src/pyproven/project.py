@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 
 from .module import Function, Module, Report, Unsupported, refuse
 from .outward import ANY, ANY_NAMES, SYS, Thing, settle
+from .types import Type
 
 if TYPE_CHECKING:
     from .verify import Run
@@ -72,8 +73,8 @@ class Project:
         # Which file imports from which, and the folder that the import started from if it was not a relative one.
         self.edges: list[tuple[Module, Module, Path | None]] = []
         self.twice: set[Module] = set()
-        # The same without those folders, and without the packages that a file is in.
-        self.links: dict[Module, set[Module]] = {}
+        # The same for the files that run with each one, asked for if there are any.
+        self.doubles: dict[Module, set[Module]] = {}
         self.origins: dict[tuple[Module, str], tuple[Module, str] | str] = {}
         self.closed: dict[Module, set[Module]] = {}
         # Asked for once for each import in each file.
@@ -129,13 +130,11 @@ class Project:
                 # `import a.b` gives a name to `a`.
                 m.things.setdefault(a.asname or parts[0], []).append(self.file(m, 0, parts if a.asname else parts[:1]))
                 for i in range(len(parts) if s in m.tree.body else 0):
-                    self.edge(m, self.locate(m, 0, parts[: i + 1]), i + 1 == len(parts))
+                    self.edge(m, self.locate(m, 0, parts[: i + 1]))
 
-    def edge(self, m: Module, found: tuple[Path, Path | None] | Module | str, direct: bool) -> None:
+    def edge(self, m: Module, found: tuple[Path, Path | None] | Module | str) -> None:
         if isinstance(found, tuple) and isinstance(x := self.read(found[0]), Module):
             self.edges.append((m, x, found[1]))
-            if direct:
-                self.links.setdefault(m, set()).add(x)
 
     def names_from(self, m: Module, s: ast.ImportFrom) -> None:
         first = s.module.split(".") if s.module else []
@@ -167,14 +166,14 @@ class Project:
                 inside = path.relative_to(m.path.parent).parts[0].removesuffix(".py") if m.path.parent in path.parents else ""
                 m.inside -= {a.asname or a.name for a in s.names} & {inside}
             target = known if isinstance(known, Module) else f"{path.name} cannot be read: {known}"
-            self.edge(m, found, True)
+            self.edge(m, found)
         else:
             target = found
         for a in s.names:
             m.imports[a.asname or a.name] = (target, a.name)
             # It can also be a file in that package.
             inner = self.locate(m, s.level, [*first, a.name])
-            self.edge(m, inner, True)
+            self.edge(m, inner)
             if isinstance(inner, Module):
                 m.imports[a.asname or a.name] = (inner, "")
             elif isinstance(inner, tuple) and not self.hits(m, s.level, first) and isinstance(x := self.read(inner[0]), Module):
@@ -250,8 +249,9 @@ class Project:
 
     def child(self, m: Module, name: str) -> Module | None:
         """The file with this name in a package, if it was read."""
-        found = [x for p in self.at(m.path.parent, [name]) if isinstance(x := self.modules.get(p), Module)] if m.path else []
-        return found[0] if len(found) == 1 else None
+        found = self.at(m.path.parent, [name]) if m.path else []
+        known = self.modules.get(found[0]) if len(found) == 1 else None
+        return known if isinstance(known, Module) else None
 
     def folders(self, path: Path) -> list[Path]:
         """Where the imports of a file may start from: its own folder, those above it in the project, and `src`."""
@@ -339,7 +339,7 @@ class Project:
 
     def link(self) -> None:
         """Work out what the names in all files mean, now that the files are there."""
-        self.twice = self.under_two_names()
+        self.twice = self.under_two_names(set(self.everything))
         settle(self.everything)
         for m in self.everything:
             m.prepare()
@@ -352,7 +352,7 @@ class Project:
             more = False
             for m in self.everything:
                 for name in used[m]:
-                    if name not in m.records and not isinstance(o := self.origin(m, name), str) and o[1] in o[0].records and not self.reaches(o[0], m):
+                    if name not in m.records and not isinstance(o := self.origin(m, name), str) and o[1] in o[0].records and not self.copies(m, o[0].records[o[1]]):
                         m.records[name], m.defaults[name] = o[0].records[o[1]], o[0].defaults[o[1]]
                         more = True
                 more |= m.read_classes()
@@ -379,11 +379,14 @@ class Project:
                 elif home is m:
                     m.unknown[name] = "this file imports it from itself"
                 elif f and f.home is home:
-                    m.functions[name] = f
+                    if why := next((w for t in [*f.params.values(), f.ret] if (w := self.copies(m, t))), None):
+                        m.unknown[name] = why
+                    else:
+                        m.functions[name] = f
                 elif its in home.reports:
                     m.unknown[name] = f"in {where}, line {home.reports[its].message_line}: {home.reports[its].message}"
                 elif its in home.records:
-                    m.unknown[name] = f"{where} also imports from this file, and then Python can have two classes with this name"
+                    m.unknown[name] = self.copies(m, home.records[its]) or f"`{its}` in {where} is not known here"
                 else:
                     m.unknown[name] = f"`{its}` in {where} is not a function with a contract, or a frozen dataclass"
 
@@ -410,6 +413,11 @@ class Project:
                     return f"`{name}` is also the name of a file or folder in {m.path.parent.name if m.path else 'a package'}"
                 if not loaded and not m.given[name]:
                     return f"this file does not import `{name}` from {m.path.parent.name if m.path else 'its package'} itself, so it may not be there"
+                where = m.path.name if m.path else ""
+                if m.moves:
+                    return f"{m.path.parent.name if m.path else ''}/{where} can change where the files of its package are"
+                if m.given["__getattr__"]:
+                    return f"`__getattr__` in {m.path.parent.name if m.path else ''}/{where} can give `{name}` another meaning"
                 file = self.child(m, name)
                 if not file:
                     return f"`{name}` in {m.path.parent.name if m.path else 'a package'} is not one file that can be read"
@@ -420,7 +428,7 @@ class Project:
                 if isinstance(target, str):
                     return target
                 if its:
-                    if why := self.unclear(target):
+                    if why := self.unclear(start, target):
                         return why
                     m, name, loaded = target, its, True
                     passed.add(m)
@@ -442,13 +450,13 @@ class Project:
                     return why
                 if rest and m.path and not self.hits(m, 0, parts) and self.is_ours(m.path, parts):
                     return f"this file does not import `{'.'.join([*parts, rest[0]])}`"
-                found = self.walk(m, parts, passed)
+                found = self.walk(start, m, parts, passed)
                 if isinstance(found, str):
                     return found
                 file = found
             if not file:
                 break
-            if why := self.unclear(file):
+            if why := self.unclear(start, file):
                 return why
             passed.add(file)
             if not rest:
@@ -474,7 +482,7 @@ class Project:
             return f"{paths[0][0]} could be found from {' or '.join(sorted(os.path.relpath(f, m.path.parent) for _, f in found)[:3])}"
         return None
 
-    def walk(self, m: Module, parts: list[str], passed: set[Module]) -> Module | str:
+    def walk(self, start: Module, m: Module, parts: list[str], passed: set[Module]) -> Module | str:
         """The file that `import shop.prices` means, if that is also what `shop.prices` stands for afterwards."""
         for i in range(1, len(parts) + 1):
             if i < len(parts) and parts[0] != "pyproven" and not self.hits(m, 0, parts[:i]) and m.path and parts[0] not in sys.stdlib_module_names:
@@ -488,18 +496,18 @@ class Project:
                 return f"{found[0].name} cannot be read: {x}"
             if i == len(parts):
                 return x
-            if why := self.unclear(x):
+            if why := self.unclear(start, x):
                 return why
             passed.add(x)
             name = parts[i]
-            if x.given[name] and not (x.given[name] == 1 and x.imports.get(name) == (x, name)):
+            if x.given[name] and (x.given["__getattr__"] or not (x.given[name] == 1 and x.imports.get(name) == (x, name))):
                 return f"`{name}` is given another meaning in {parts[i - 1]}/__init__.py"
         raise AssertionError
 
-    def unclear(self, target: Module) -> str | None:
+    def unclear(self, start: Module, target: Module) -> str | None:
         """Why the names in a file may not be what they seem."""
         where = target.path.name if target.path else "pyproven"
-        if target in self.twice:
+        if target in self.doubled(start):
             return f"{where} is imported under two names in these files, which gives Python two copies of it"
         if target.star:
             return f"{where} uses `from ... import *`, which could replace any name in it"
@@ -507,32 +515,39 @@ class Project:
             return f"{where} can change what a function or builtin does: {ast.unparse(target.patch)}"
         return None
 
-    def reaches(self, start: Module, end: Module) -> bool:
-        """Whether a file imports from another one, maybe through others."""
-        seen, todo = {start}, [start]
-        while todo:
-            m = todo.pop()
-            if m is end:
-                return True
-            more = self.links.get(m, set()) - seen
-            seen |= more
-            todo += more
-        return False
+    def copies(self, m: Module, t: Type) -> str | None:
+        """Why Python can have two classes for one that is in this type, which are never equal, as this file sees it."""
+        if t.kind == "record" and t.home:
+            if m.path and t.home == str(m.path):
+                # `python app.py` runs it under another name than `import app` in the other file does.
+                return f"it uses `{t.name}` from this file, which Python loads again when that file imports it"
+            if any(str(x.path) == t.home for x in self.doubled(m)):
+                return f"it uses `{t.name}` from {Path(t.home).name}, which is imported under two names in these files"
+        return next((why for x in t.args if (why := self.copies(m, x))), None)
 
-    def under_two_names(self) -> set[Module]:
+    def doubled(self, m: Module) -> set[Module]:
+        """The files that Python loads twice in a program that uses this one."""
+        if not self.twice:
+            return self.twice
+        if m not in self.doubles:
+            self.doubles[m] = self.under_two_names(self.running(m))
+        return self.doubles[m]
+
+    def under_two_names(self, among: set[Module]) -> set[Module]:
         """Files imported as `a.b` in one place and as `b` in another. Python runs those twice, and their classes differ."""
         bases: dict[Module, set[Path]] = {}
-        for _, target, base in self.edges:
+        edges = [e for e in self.edges if e[0] in among]
+        for _, target, base in edges:
             if base:
                 bases.setdefault(target, set()).add(base)
         # A relative import stays in the package that the file itself was imported in.
-        for m, _, base in self.edges:
+        for m, _, base in edges:
             if base is None and m not in bases and m.path:
                 bases[m] = {self.outside(m.path)}
         more = True
         while more:
             more = False
-            for m, target, base in self.edges:
+            for m, target, base in edges:
                 if base is None and not bases[m] <= bases.setdefault(target, set()):
                     bases[target] |= bases[m]
                     more = True

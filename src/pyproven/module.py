@@ -214,6 +214,8 @@ class Module:
             renamed = isinstance(s, ast.ImportFrom) and s.module == "pyproven" and (s not in self.tree.body or any(a.asname not in (None, a.name) or a.name == "*" for a in s.names))
             renamed |= isinstance(s, ast.ImportFrom) and (s.module or "").startswith("pyproven.") and any(a.name in CONTRACTS or a.name == "*" for a in s.names)
             if renamed or (isinstance(s, ast.Import) and any(a.name.split(".")[0] == "pyproven" and not (a.asname and a.name.startswith("pyproven.std.")) for a in s.names)):
+                if isinstance(s, ast.Import) and all(a.name.startswith("pyproven.std.") for a in s.names):
+                    raise ValueError(f"line {s.lineno}: import the library as in `from pyproven.std import ints`")
                 raise ValueError(f"line {s.lineno}: import contracts by name at the top level of the file, as in `from pyproven import requires, ensures`")
         for s in self.tree.body:
             if isinstance(s, ast.ImportFrom) and s.module == "pyproven" and s.level == 0:

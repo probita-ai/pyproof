@@ -84,6 +84,15 @@ FAKE = "class Fake:\n    one = staticmethod(lambda: 7)\n"
         ("from shop import lib", "lib.one", {"shop/__init__.py": f"from . import lib\n{FAKE}lib = Fake\n", "shop/lib.py": ONE}, "also the name of a file"),
         ("import shop.lib", "shop.lib.one", {"shop/__init__.py": "from .lib import lib\n", "shop/lib.py": ONE + "lib = 3\n"}, "another meaning"),
         ("import shop.lib", "shop.lib.one", {"shop/__init__.py": "from .lib import *\n", "shop/lib.py": ONE + "lib = 3\n"}, "import *"),
+        # The package looks for its files somewhere else.
+        ("from shop import lib", "lib.one", {"shop/__init__.py": "__path__.insert(0, 'x')\n", "shop/lib.py": ONE}, "where the files"),
+        ("import shop", "shop.lib.one", {"shop/__init__.py": "__path__ = ['x', *__path__]\nfrom . import lib\n", "shop/lib.py": ONE}, "where the files"),
+        # `from` asks this first.
+        ("from shop import lib", "lib.one", {"shop/__init__.py": f"{FAKE}def __getattr__(n):\n    return Fake\n", "shop/lib.py": ONE}, "__getattr__"),
+        ("import shop.lib", "shop.lib.one", {"shop/__init__.py": f"{FAKE}def __getattr__(n):\n    return Fake\nfrom . import lib\n", "shop/lib.py": ONE}, "another meaning"),
+        ("import fake\nfrom shop import lib", "lib.one", {**PACK, "fake.py": f"import shop\n{FAKE}shop.__getattr__ = lambda n: Fake\n"}, "can change"),
+        # Python takes the compiled one.
+        ("from shop import lib", "lib.one", {**PACK, "shop/lib.cpython-313-darwin.so": ""}, "not one file"),
         # Something else changes it.
         ("import shop.lib\nfrom fake import Fake\nshop.lib = Fake", "shop.lib.one", {**PACK, "fake.py": FAKE}, "can change"),
         ("import shop.lib\nimport fake", "shop.lib.one", {**PACK, "fake.py": f"import shop\n{FAKE}shop.lib = Fake\n"}, "can change"),
@@ -136,6 +145,42 @@ def test_classes(tmp_path: Path) -> None:
     got = look(tmp_path, "app.py")
     assert got["use"] == got["new"] == ("verified", "") and got["bad"][0] == "not proved" and got["odd"][0] == "unsupported"
     assert look(tmp_path, "shop/lib.py")["cost"] == ("verified", "")
+
+
+BOTH = "def use() -> bool:\n    ensures(lambda r: r == True)\n    return {} == {}\n"
+
+
+def test_two_copies_of_a_class(tmp_path: Path) -> None:
+    make = "import {0}\n" + HEAD + "def make() -> {0}.Item:\n    ensures(lambda r: r == {0}.Item(1))\n    return {0}.Item(1)\n"
+    # The file that is started runs again when another one imports it.
+    app = "import pkg.other\n" + HEAD + ITEM + BOTH.format("pkg.lib.make()", "Item(1)")
+    write(tmp_path, {"app.py": app, "pkg/__init__.py": "from . import lib\n", "pkg/other.py": "", "pkg/lib.py": make.format("app")})
+    assert python(tmp_path) == "False"
+    got = look(tmp_path, "app.py")["use"]
+    assert got[0] == "unsupported" and "loads again" in got[1]
+    # Here two other files each use their own copy, and this one brings them together.
+    write(tmp_path, {"both.py": "import one, two\n" + HEAD + BOTH.format("one.make()", "two.make()"), "src/models.py": ITEM, "one.py": make.format("models"), "two.py": make.format("src.models")})
+    assert python(tmp_path, "both.py") == "False"
+    got = look(tmp_path, "both.py")["use"]
+    assert got[0] == "unsupported" and "two names" in got[1]
+    # Neither of those has two of them on its own.
+    assert look(tmp_path, "one.py")["make"] == look(tmp_path, "two.py")["make"] == ("verified", "")
+
+
+@pytest.mark.parametrize("line", ["import shop.services", "from shop import services", "from . import services"])
+def test_files_that_import_each_other(tmp_path: Path, line: str) -> None:
+    size = "from shop.models import Item\n" + HEAD + "def size(x: Item) -> int:\n    ensures(lambda r: r == x.price)\n    return x.price\n"
+    app = "from shop.models import Item\nfrom shop.services import size\n" + HEAD + "def use() -> int:\n    ensures(lambda r: r == 1)\n    return size(Item(1))\n"
+    write(tmp_path, {"shop/__init__.py": "", "shop/models.py": ITEM + line + "\n", "shop/services.py": size, "app.py": app})
+    assert look(tmp_path, "app.py")["use"] == look(tmp_path, "shop/services.py")["size"] == ("verified", "")
+    assert python(tmp_path) == "1"
+
+
+def test_separate_scripts(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    # `tool.py` is started in its own folder, and is no part of the other program.
+    write(tmp_path, {"pkg/helpers.py": ONE, "pkg/tool.py": "import helpers\n" + use("helpers.one"), "app.py": "from pkg.helpers import one\n" + use("one")})
+    assert main(["check", str(tmp_path)]) == 0
+    assert "3 verified" in capsys.readouterr().out
 
 
 def test_errors_and_changes(tmp_path: Path) -> None:

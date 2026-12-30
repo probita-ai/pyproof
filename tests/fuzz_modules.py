@@ -23,6 +23,54 @@ NAMES = ["a", "b", "f"]
 RUN = "import sys, runpy; sys.path.insert(0, sys.argv[1]); print(runpy.run_path(sys.argv[1] + '/app.py')['use']())"
 
 
+CLASS = "from dataclasses import dataclass\n@dataclass(frozen=True)\nclass Item:\n    n: int\n"
+
+
+def classes(r: random.Random) -> tuple[dict[str, str], str]:
+    """Files that hand each other a class, and one that compares what comes out of them."""
+    paths = r.sample(["a.py", "b.py", "p/a.py", "p/b.py", "p/c.py", "p/__init__.py", "p/q/a.py"], r.randint(2, 5))
+    full = {p: p.removesuffix(".py").removesuffix("/__init__").replace("/", ".") for p in paths} | {"app.py": "app"}
+
+    def way(path: str) -> str:
+        """A name for something in another file, with the import that gives it."""
+        # Mostly from those further on, since files that import each other often do not start.
+        after = [p for p in paths if path == "app.py" or paths.index(p) > paths.index(path)]
+        other = r.choice(after if after and r.random() < 0.8 else [p for p in full if p != path])
+        name = full[other]
+        last = name.split(".")[-1]
+        if "/" in path and r.random() < 0.2 and "/" in other:
+            # As if this file was started in its own folder.
+            name = last
+        folder = name.rpartition(".")[0]
+        if other in owners and r.random() < 0.5:
+            return f"from {name} import Item as I{len(name)}, make as m{len(name)}\n@{len(name)}"
+        kinds = [(f"import {name}", name), (f"import {name} as z{len(name)}", f"z{len(name)}"), (f"import {name} as v{len(name)}", f"v{len(name)}")]
+        if folder:
+            kinds += [(f"from {folder} import {last} as y{len(name)}", f"y{len(name)}")]
+        line, start = r.choice(kinds)
+        return f"{line}\n@{start + '.' if start else ''}{'' if start else len(name)}"
+
+    files: dict[str, str] = {}
+    owners: set[str] = set()
+    for path in [*reversed(paths), "app.py"]:
+        line, _, start = way(path).partition("\n@")
+        item = start + "Item" if start.endswith(".") else f"I{start}"
+        own = r.random() < (0.3 if path != paths[-1] else 0.95)
+        kept = CLASS if own else ""
+        at = "Item" if own else item
+        # Where the class can be had by name.
+        if own:
+            owners.add(path)
+        parts = [line, kept] if not own or r.random() < 0.3 else [kept, line]
+        text = "\n".join([HEAD, *parts, f"def make() -> {at}:\n    ensures(lambda r: r == {at}(1))\n    return {at}(1)", ""])
+        if path == "app.py":
+            again, _, start = way(path).partition("\n@")
+            other = start + "make" if start.endswith(".") else f"m{start}"
+            text += f"{again}\ndef use() -> bool:\n    ensures(lambda r: r == WANT)\n    return {r.choice(['make()', at + '(1)'])} {r.choice(['==', '!='])} {other}()\n"
+        files[path] = text
+    return files, files.pop("app.py")
+
+
 class Writer:
     def __init__(self, r: random.Random) -> None:
         self.r, self.value = r, 0
@@ -51,7 +99,7 @@ class Writer:
             kinds += [f"from {dots} import {r.choice(NAMES)}{alias}"] * 3 + [f"from {dots}{r.choice(NAMES)} import {r.choice(NAMES)}{alias}"] * 2
         if r.random() < 0.12:
             other = r.choice(self.names or ["a"])
-            kinds = [f"import {other}\n{other}.{r.choice(NAMES)} = lambda: 0", f"{r.choice(NAMES)} = {r.choice(NAMES)}", f"class {r.choice(NAMES)}:\n    f = staticmethod(lambda: 0)", f"from {other} import *"]
+            kinds = [f"import {other}\n{other}.{r.choice(NAMES)} = lambda: 0", f"{r.choice(NAMES)} = {r.choice(NAMES)}", f"class {r.choice(NAMES)}:\n    f = staticmethod(lambda: 0)", f"from {other} import *", "class F:\n    a = b = f = staticmethod(lambda: 0)\ndef __getattr__(n):\n    if n[0] == '_':\n        raise AttributeError(n)\n    return F"]
         return r.choice(kinds)
 
     def text(self, path: str, lines: int) -> str:
@@ -80,39 +128,46 @@ def main() -> None:
     p.add_argument("--count", type=int, default=100)
     p.add_argument("--seed", type=int, default=random.randrange(10**6))
     p.add_argument("--seconds", type=float, default=1e9)
+    p.add_argument("--classes", action="store_true", help="compare classes instead of calling functions")
     a = p.parse_args()
     seen: Counter[str] = Counter()
     problems, start = 0, time.time()
     for i in range(a.count):
         if time.time() - start > a.seconds:
             break
-        w = Writer(random.Random(f"{a.seed} {i}"))
-        lines, call = w.app()
-        text = f"{lines}\n{HEAD}def use() -> int:\n    ensures(lambda r: r == WANT)\n    return {call}()\n"
+        r = random.Random(f"{a.seed} {i}")
+        if a.classes:
+            files, text = classes(r)
+            wants, call = ["False", "True"], ""
+        else:
+            w = Writer(r)
+            lines, call = w.app()
+            text = f"{lines}\n{HEAD}def use() -> int:\n    ensures(lambda r: r == WANT)\n    return {call}()\n"
+            files, wants = w.files, [str(k) for k in range(w.value + 1)]
         with tempfile.TemporaryDirectory() as folder:
             top = Path(folder).resolve()
-            for name, x in {**w.files, "pyproject.toml": "", "app.py": text}.items():
+            for name, x in {**files, "pyproject.toml": "", "app.py": text}.items():
                 (top / name).parent.mkdir(parents=True, exist_ok=True)
                 (top / name).write_text(x)
-            found = [k for k in range(w.value + 1) if (s := next((r for r in check(text.replace("WANT", str(k)), 2000, path=top / "app.py") if r.name == "use"), None)) and s.status == "verified"] if usable(text, top) else []
+            found = [k for k in wants if (s := next((r for r in check(text.replace("WANT", k), 2000, path=top / "app.py") if r.name == "use"), None)) and s.status == "verified"] if usable(text.replace("WANT", wants[0]), top) else []
             seen["proved" if found else "refused"] += 1
             if not found:
                 continue
             seen["through a file" if "." in call else "by name"] += 1
-            r = subprocess.run([sys.executable, "-c", RUN, folder], capture_output=True, text=True)
-        if r.returncode:
-            why = r.stderr.strip().splitlines()[-1]
+            ran = subprocess.run([sys.executable, "-c", RUN, folder], capture_output=True, text=True)
+        if ran.returncode:
+            why = ran.stderr.strip().splitlines()[-1]
             # The program does not start at all.
-            broken = "in <module>\n" in r.stderr and ", in use" not in r.stderr
+            broken = "in <module>\n" in ran.stderr and ", in use" not in ran.stderr
             seen["does not start" if broken else "fails"] += 1
             if broken:
                 continue
         else:
-            why = r.stdout.strip()
-        if why != str(found[0]) or len(found) > 1:
+            why = ran.stdout.strip()
+        if why != found[0] or len(found) > 1:
             problems += 1
             print(f"PROBLEM seed {a.seed} case {i}: proved {found}, Python: {why}")
-            for name, x in {**w.files, "app.py": text}.items():
+            for name, x in {**files, "app.py": text}.items():
                 print(f"--- {name}\n{x}")
     print(f"seed {a.seed}: {problems} problem(s). {dict(seen)}")
     sys.exit(bool(problems))
@@ -120,7 +175,7 @@ def main() -> None:
 
 def usable(text: str, top: Path) -> bool:
     """Whether the call is understood at all, which saves trying every number."""
-    return any(r.name == "use" and r.status != "unsupported" for r in check(text.replace("WANT", "0"), 2000, path=top / "app.py"))
+    return any(r.name == "use" and r.status != "unsupported" for r in check(text, 2000, path=top / "app.py"))
 
 
 if __name__ == "__main__":

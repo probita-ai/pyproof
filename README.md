@@ -153,7 +153,8 @@ Functions with contracts and frozen dataclasses can be imported by name, also wi
 - If more than one file fits, or none, using the name is refused. So is anything from a file that Python would load twice, as `shop.models` and as `src.shop.models`, or from a package that changes its `__path__`
 - A function in an `__init__.py` can't have the name of a file or folder in that package, unless it comes from that file. Python replaces it when that file is imported
 - `shop.prices.total(...)` needs `import shop.prices` in the same file, or in `shop/__init__.py` an import such as `from . import prices`. With only `import shop`, that file may not be loaded
-- If the `__init__.py` of a package gives another meaning to the name of one of its files, using that file as `shop.prices` is refused
+- If the `__init__.py` of a package gives another meaning to the name of one of its files, using that file as `shop.prices` is refused. So is `from shop import prices` if that `__init__.py` has a `__getattr__`
+- When two files import each other, the one with a class can't use functions of the other that take or return that class. Python has two copies of the class if that file is the one you start
 - Contracts themselves are always imported by name, as in `from pyproven import requires`
 - Imports must be at the top level of the file, not inside `if` or `try`
 
@@ -176,7 +177,7 @@ uv venv && uv pip install -e . pytest
 .venv/bin/pytest
 ```
 
-`tests/fuzz.py` and `tests/fuzz_values.py` write random functions, run them, and report any proof that a real run contradicts. `tests/fuzz_modules.py` does the same with random files and imports.
+`tests/fuzz.py` and `tests/fuzz_values.py` write random functions, run them, and report any proof that a real run contradicts. `tests/fuzz_modules.py` does the same with random files and imports, and with `--classes` for classes that files share.
 
 `python scripts/site.py` writes the documentation to `site/`. It is made from this file and from the library, and published on each push to `main`.
 
