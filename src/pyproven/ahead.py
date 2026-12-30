@@ -22,7 +22,7 @@ from pathlib import Path
 
 from .module import Function, Module, Report, dotted
 from .project import Files, Project
-from .verify import Run, compares, makes_new
+from .verify import Run, compares, makes_new, touched, uses
 
 DAYS = 60 * 24 * 60 * 60
 
@@ -52,16 +52,21 @@ def names_in(*nodes: ast.AST) -> list[str]:
     return sorted({d for x in nodes for n in ast.walk(x) if isinstance(n, (ast.Name, ast.Attribute)) and (d := dotted(n))})
 
 
+def signature(g: Function) -> list[object]:
+    """What callers of a function rely on."""
+    contract = [s for s in g.node.body if isinstance(s, ast.Expr) and s not in g.body]
+    known = [g.waits, makes_new(g), bool(g.names) and compares(g), sorted(touched(g)), g.home.library]
+    names = [x for x in names_in(g.node.args, *contract) if x not in g.home.functions]
+    return [str(g.home.path), g.name, ast.dump(g.node.args), repr(list(g.params.items())), repr(g.ret), [ast.dump(s) for s in contract], known, meaning(g.home, names)]
+
+
 def meaning(m: Module, names: list[str]) -> list[object]:
     """Everything that a proof can depend on through these names, as this file sees them."""
     out: list[object] = []
     for n in names:
         first = n.split(".")[0]
         if n in m.functions:
-            g = m.functions[n]
-            contract = [s for s in g.node.body if isinstance(s, ast.Expr) and s not in g.body]
-            out.append([n, "function", ast.dump(g.node.args), repr(list(g.params.items())), repr(g.ret), [ast.dump(s) for s in contract], makes_new(g), bool(g.names) and compares(g), g.home.library])
-            out.append(meaning(g.home, [x for x in names_in(g.node.args, *contract) if x not in g.home.functions]))
+            out.append([n, signature(m.functions[n])])
         elif n in m.records:
             out.append([n, "class", repr(m.records[n]), [[k, ast.dump(v)] for k, v in m.defaults[n].items()]])
         elif n in m.unknown or n in m.reports:
@@ -71,8 +76,19 @@ def meaning(m: Module, names: list[str]) -> list[object]:
 
 
 def fingerprint(f: Function) -> str:
-    kind = [ast.dump(f.node), repr(list(f.params.items())), repr(f.ret), repr(f.names), meaning(f.home, names_in(f.node))]
+    # The class of an object is not known here, so every method with one of the names counts.
+    methods = [signature(g) for g in in_order(uses(f)) if "." in g.name]
+    kind = [ast.dump(f.node), repr(list(f.params.items())), repr(f.ret), repr(f.names), meaning(f.home, names_in(f.node)), methods]
     return hashlib.sha256(json.dumps([tools(), kind]).encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def in_order(some: set[Function]) -> list[Function]:
+    return sorted(some, key=lambda g: (str(g.home.path), g.name))
+
+
+def called(f: Function) -> dict[str, Function]:
+    """What a function can call, by a name that is the same in every run."""
+    return {f"{g.home.path}:{g.name}": g for g in uses(f)}
 
 
 def folder() -> Path:
@@ -97,11 +113,12 @@ class Memory:
             key = self.keys[f] = fingerprint(f)
             file = self.at / key[:2] / key
             known = json.loads(file.read_text())
-            calls, passed = ({f.home.functions[n] for n in known[k]} for k in ("calls", "passed"))
+            names = called(f)
+            calls, passed = ({names[n] for n in known[k]} for k in ("calls", "passed"))
             goals, ends = int(known["goals"]), bool(known["ends"])
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
             return None
-        r = f.home.reports[f.node.name]
+        r = f.home.reports[f.name]
         r.goals = r.proved = goals
         try:
             os.utime(file)
@@ -110,10 +127,10 @@ class Memory:
         return Done(calls, passed, ends)
 
     def keep(self, f: Function, run: Run | Done) -> None:
-        r = f.home.reports[f.node.name]
+        r = f.home.reports[f.name]
         if r.status != "verified" or f not in self.keys:
             return
-        names = {g: n for n, g in f.home.functions.items()}
+        names = {g: n for n, g in called(f).items()}
         file = self.at / self.keys[f][:2] / self.keys[f]
         try:
             file.parent.mkdir(parents=True, exist_ok=True)
@@ -160,7 +177,7 @@ def one(path: Path, name: str, timeout: int) -> Answer | None:
         return None
     r = m.reports[name]
     run = Run(m.functions[name], r, timeout).go()
-    calls, passed = ([(g.home.path, g.node.name) for g in some if g.home.path] for some in (run.calls, run.passed))
+    calls, passed = ([(g.home.path, g.name) for g in some if g.home.path] for some in (run.calls, run.passed))
     return r, calls, passed, run.loops_end
 
 
@@ -170,8 +187,8 @@ def needed(modules: list[Module]) -> list[Function]:
     seen = dict.fromkeys(todo)
     while todo:
         f = todo.pop()
-        for n in names_in(f.node):
-            if (g := f.home.functions.get(n)) and g not in seen and not g.home.library:
+        for g in in_order(uses(f)):
+            if g not in seen and not g.home.library:
                 seen[g] = None
                 todo.append(g)
     return list(seen)
@@ -198,12 +215,12 @@ def prove_ahead(modules: list[Module], timeout: int, jobs: int, memory: Memory |
     # Most projects are done before other processes would have started.
     while todo and (jobs < 2 or len(todo) < 2 or time.monotonic() - start < patience):
         f = todo.pop(0)
-        project.runs[f] = Run(f, f.home.reports[f.node.name], timeout).go()
+        project.runs[f] = Run(f, f.home.reports[f.name], timeout).go()
     if todo:
         paths = [m.path for m in project.everything if m.path]
         try:
             with ProcessPoolExecutor(min(jobs, len(todo)), get_context("spawn"), begin, (project.files, paths)) as pool:
-                waiting = {pool.submit(one, f.home.path or Path(), f.node.name, timeout): f for f in todo}
+                waiting = {pool.submit(one, f.home.path or Path(), f.name, timeout): f for f in todo}
                 for w in as_completed(waiting):
                     if answer := w.result():
                         take(project, waiting[w], *answer)
@@ -221,7 +238,7 @@ def take(project: Project, f: Function, r: Report, calls: Where, passed: Where, 
     def found(some: Where) -> set[Function]:
         return {m.functions[name] for path, name in some if isinstance(m := project.modules[path], Module)}
 
-    mine = f.home.reports[f.node.name]
+    mine = f.home.reports[f.name]
     for x in fields(Report):
         setattr(mine, x.name, getattr(r, x.name))
     project.runs[f] = Done(found(calls), found(passed), loops_end)

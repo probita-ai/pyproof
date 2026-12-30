@@ -25,7 +25,7 @@ class Type:
 
     def __str__(self) -> str:
         match self.kind:
-            case "record" | "var":
+            case "record" | "object" | "var":
                 return self.name
             case "call":
                 return f"Callable[[{', '.join(map(str, self.args[:-1]))}], {self.args[-1]}]"
@@ -39,11 +39,14 @@ class Type:
 INT, BOOL, STR, FLOAT, NONE = (Type(k) for k in ("int", "bool", "str", "float", "None"))
 PLAIN = (INT, BOOL, STR, FLOAT)
 KEYS = (INT, BOOL, STR)
+# What has an identity, so that every name for it sees its changes. An "object" is of a class whose fields can change, and a
+# "record" of one whose fields cannot.
+CHANGING = ("list", "dict", "set", "object")
 
 
 def changeable(t: Type) -> bool:
     """Whether a value of this type is, or holds, something that can change."""
-    return t.kind in ("list", "dict", "set") or any(map(changeable, t.args))
+    return t.kind in CHANGING or any(map(changeable, t.args))
 
 
 def has_float(t: Type) -> bool:
@@ -156,7 +159,7 @@ def payload(t: Type, e: z3.ExprRef) -> z3.ExprRef:
 def choose(c: z3.BoolRef, t: Type, a: z3.ExprRef, b: z3.ExprRef) -> z3.ExprRef:
     if a.eq(b):
         return a
-    if t.kind in ("list", "dict", "set", "tuple", "record"):
+    if t.kind in ("list", "dict", "set", "tuple", "record", "object"):
         return make(t, *[z3.If(c, part(t, a, i), part(t, b, i)) for i in range(sort(t).constructor(0).arity())])
     return z3.If(c, a, b)
 
@@ -174,9 +177,9 @@ class Names:
 
 def fresh(name: str, t: Type, names: Names) -> z3.ExprRef:
     """Any value at all, to be used together with `facts`."""
-    if t.kind in ("list", "dict", "set", "tuple", "record"):
+    if t.kind in ("list", "dict", "set", "tuple", "record", "object"):
         d = sort(t).constructor(0)
-        parts = [fresh(f"{name}.{i}", a, names) for i, a in enumerate(t.args)] if t.kind in ("tuple", "record") else [z3.Const(names(f"{name}.{i}"), d.domain(i)) for i in range(d.arity())]
+        parts = [fresh(f"{name}.{i}", a, names) for i, a in enumerate(t.args)] if t.kind in ("tuple", "record", "object") else [z3.Const(names(f"{name}.{i}"), d.domain(i)) for i in range(d.arity())]
         return make(t, *parts)
     return z3.Const(names(name), sort(t))
 
@@ -201,7 +204,7 @@ def facts(t: Type, e: z3.ExprRef, names: Names) -> Iterator[z3.BoolRef]:
         case "optional":
             for f in facts(t.args[0], payload(t, e), names):
                 yield z3.Implies(z3.Not(is_nothing(t, e)), f)
-        case "tuple" | "record":
+        case "tuple" | "record" | "object":
             for i, a in enumerate(t.args):
                 yield from facts(a, part(t, e, i), names)
 
@@ -221,7 +224,7 @@ def equal(t: Type, a: z3.ExprRef, b: z3.ExprRef, names: Names) -> z3.BoolRef:
             return z3.And(part(t, a, 0) == part(t, b, 0), size(t, a) == size(t, b), z3.ForAll([k], z3.Implies(part(t, a, 0)[k], equal(t.args[1], part(t, a, 1)[k], part(t, b, 1)[k], names))))
         case "optional":
             return z3.And(is_nothing(t, a) == is_nothing(t, b), z3.Or(is_nothing(t, a), equal(t.args[0], payload(t, a), payload(t, b), names)))
-        case "tuple" | "record":
+        case "tuple" | "record" | "object":
             return z3.And(*[equal(x, part(t, a, i), part(t, b, i), names) for i, x in enumerate(t.args)])
     return a == b
 
@@ -283,9 +286,9 @@ def literal(model: z3.ModelRef, t: Type, e: z3.ExprRef) -> str:
         return table(model, t, e)
     if t.kind == "optional":
         return "None" if z3.is_true(model.eval(is_nothing(t, e), model_completion=True)) else literal(model, t.args[0], payload(t, e))
-    if t.kind in ("tuple", "record"):
+    if t.kind in ("tuple", "record", "object"):
         parts = [literal(model, a, part(t, e, i)) for i, a in enumerate(t.args)]
-        if t.kind == "record":
+        if t.kind != "tuple":
             return f"{t.name}({', '.join(f'{f}={p}' for f, p in zip(t.fields, parts))})"
         return f"({', '.join(parts)}{',' if len(parts) == 1 else ''})"
     n = int(literal(model, INT, size(t, e)))

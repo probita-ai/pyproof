@@ -48,7 +48,7 @@ def tests(m: Module, reports: list[Report], taken: set[str]) -> tuple[set[str], 
     out = []
     for r in reports:
         f = m.functions.get(r.name)
-        if r.status != "not proved" or not f or f.home is not m or not r.name.isidentifier():
+        if r.status != "not proved" or not f or f.home is not m:
             continue
         seen: set[str] = set()
         for failure in filter(usable, r.failures):
@@ -59,8 +59,8 @@ def tests(m: Module, reports: list[Report], taken: set[str]) -> tuple[set[str], 
             if call in seen or renamed.missing:
                 continue
             seen.add(call)
-            names |= {r.name, *renamed.used}
-            test = base = f"test_{r.name}"
+            names |= {r.name.split(".")[0], *renamed.used}
+            test = base = f"test_{r.name.replace('.', '_')}"
             n = 1
             while test in taken:
                 n += 1

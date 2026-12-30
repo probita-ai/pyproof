@@ -1,0 +1,260 @@
+"""Classes whose fields can change, and methods with contracts."""
+
+import pytest
+
+from pyproven.runtime import ContractError, holds
+from pyproven.verify import check
+
+START = '''
+from dataclasses import dataclass, field
+from pyproven import requires, ensures, invariant, decreases, modifies, raises, old
+
+
+@dataclass
+class Account:
+    owner: str
+    balance: int = 0
+    log: list[int] = field(default_factory=list)
+
+    def put(self, n: int) -> None:
+        requires(n > 0)
+        modifies(self)
+        ensures(lambda: self.balance == old(self.balance) + n)
+        ensures(lambda: len(self.log) == len(old(self.log)) + 1 and self.log[-1] == n)
+        self.balance += n
+        self.log.append(n)
+
+    def take(self, n: int) -> int:
+        requires(n > 0)
+        modifies(self)
+        raises(ValueError, n > self.balance)
+        ensures(lambda r: r == self.balance and r == old(self.balance) - n)
+        if n > self.balance:
+            raise ValueError("not enough")
+        self.balance -= n
+        return self.balance
+
+    def rich(self, than: int = 100) -> bool:
+        ensures(lambda r: r == (self.balance > than))
+        return self.balance > than
+
+    def total(self) -> int:
+        modifies(self)
+        ensures(lambda r: r >= old(self.balance) and self.balance == r)
+        for x in self.log:
+            invariant(self.balance >= old(self.balance))
+            if x > 0:
+                self.balance += x
+        return self.balance
+
+
+@dataclass(frozen=True)
+class Point:
+    x: int
+    y: int
+
+    def moved(self, dx: int) -> "Point":
+        return Point(self.x + dx, self.y)
+
+    def size(self) -> int:
+        ensures(lambda r: r == abs(self.x) + abs(self.y))
+        return abs(self.x) + abs(self.y)
+
+
+@dataclass
+class Bank:
+    accounts: list[Account]
+    names: dict[str, Account]
+    main: Account
+
+
+def move(a: Account, b: Account, n: int) -> None:
+    requires(0 < n and n <= a.balance)
+    modifies(a, b)
+    ensures(lambda: a.balance == old(a.balance) - n and b.balance == old(b.balance) + n)
+    ensures(lambda: a.balance + b.balance == old(a.balance) + old(b.balance))
+    a.take(n)
+    b.put(n)
+'''
+
+
+def verdict(body: str, name: str) -> tuple[str, str]:
+    r = next(r for r in check(START + body, 5000) if r.name == name)
+    return r.status, r.message or "; ".join(f"{f.kind} {f.text}" for f in r.failures)
+
+
+def test_the_class_itself() -> None:
+    got = {r.name: (r.status, r.message or r.failures) for r in check(START, 5000)}
+    assert set(got) == {"Account.put", "Account.take", "Account.rich", "Account.total", "Point.size", "move"}
+    assert {n for n, (s, _) in got.items() if s != "verified"} == set(), got
+
+
+GOOD = {
+    "made": "    ensures(lambda r: r.balance == 5 and r.owner == 'a' and len(r.log) == 1)\n    a = Account('a')\n    a.put(5)\n    return a\n|() -> Account",
+    "same_owner": "    modifies(a)\n    ensures(lambda: a.owner == old(a.owner))\n    a.put(3)\n|(a: Account) -> None",
+    "kept_log": "    requires(a.balance > 9)\n    modifies(a)\n    ensures(lambda: a.log == old(a.log))\n    a.take(3)\n|(a: Account) -> None",
+    "alias": "    modifies(a)\n    ensures(lambda r: r == 7)\n    b = a\n    b.balance = 7\n    return a.balance\n|(a: Account) -> int",
+    "apart": "    modifies(a)\n    ensures(lambda r: r == old(b.balance))\n    a.balance += 1\n    return b.balance\n|(a: Account, b: Account) -> int",
+    "caught": "    ensures(lambda r: r == 0)\n    a = Account('x', 1)\n    try:\n        return a.take(2)\n    except ValueError:\n        return 0\n|() -> int",
+    "in_list": "    requires(len(b.accounts) > 1)\n    modifies(b)\n    ensures(lambda: b.accounts[1].balance == old(b.accounts)[1].balance and b.accounts[0].balance == old(b.accounts)[0].balance + 2)\n    b.accounts[0].put(2)\n|(b: Bank) -> None",
+    "a_field": "    modifies(b)\n    ensures(lambda: b.main.balance == 4 and b.accounts == old(b.accounts))\n    b.main.balance = 4\n|(b: Bank) -> None",
+    "key": "    requires('x' in b.names)\n    modifies(b)\n    ensures(lambda: b.names['x'].owner == 'me')\n    b.names['x'].owner = 'me'\n|(b: Bank) -> None",
+    "point": "    ensures(lambda r: r == 7)\n    return Point(-3, 4).size()\n|() -> int",
+    "loop": "    modifies(a)\n    requires(all(x > 0 for x in xs))\n    ensures(lambda: a.owner == old(a.owner) and a.balance >= old(a.balance))\n    for x in xs:\n        invariant(a.balance >= old(a.balance))\n        a.put(x)\n|(a: Account, xs: list[int]) -> None",
+    "maybe": "    ensures(lambda r: r >= 0 or a is not None)\n    return 0 if a is None else a.balance\n|(a: Account | None) -> int",
+    "equal": "    ensures(lambda r: r)\n    return Account('a', 1) == Account('a', 1, [])\n|() -> bool",
+    "quoted": "    ensures(lambda r: r.y == p.y)\n    return Point(1, p.y)\n|(p: 'Point') -> 'Point'",
+    "swapped": "    modifies(a)\n    ensures(lambda: a.balance == len(old(a.log)))\n    a.balance, a.owner = len(a.log), 'x'\n|(a: Account) -> None",
+}
+
+
+@pytest.mark.parametrize("name", GOOD)
+def test_good(name: str) -> None:
+    body, head = GOOD[name].rsplit("\n|", 1)
+    source = f"\n\ndef {name}{head.strip()}:\n{body}"
+    assert verdict(source, name)[0] == "verified", verdict(source, name)
+
+
+# What must not be proved, and what the answer has to mention.
+BAD = {
+    "unsaid": ("    ensures(lambda: True or a.balance == 1)\n    a.balance = 1\n|(a: Account) -> None", "modifies(a)"),
+    "unsaid2": ("    ensures(lambda: a.balance >= 0 or a.balance < 0)\n    a.put(1)\n|(a: Account) -> None", "modifies(a)"),
+    "log_moved": ("    modifies(a)\n    ensures(lambda: a.log == old(a.log))\n    a.put(3)\n|(a: Account) -> None", "ensures"),
+    "balance_moved": ("    modifies(a)\n    ensures(lambda: a.balance == old(a.balance))\n    a.put(3)\n|(a: Account) -> None", "ensures"),
+    "twice": ("    modifies(a)\n    ensures(lambda: a.balance == 1)\n    move(a, a, 1)\n|(a: Account) -> None", "same one"),
+    "shared": ("    modifies(xs)\n    ensures(lambda r: len(r.log) == 0)\n    a = Account('a', 0, xs)\n    xs.append(1)\n    return a\n|(xs: list[int]) -> Account", "changed from outside"),
+    "two_places": ("    modifies(b)\n    ensures(lambda: len(b.accounts) >= 0)\n    b.accounts.append(b.main)\n|(b: Bank) -> None", "changed from outside"),
+    "held": ("    modifies(b)\n    ensures(lambda r: r == old(b.main.balance))\n    m = b.main\n    b.main.balance = 9\n    return m.balance\n|(b: Bank) -> int", "belongs to something else"),
+    "typo": ("    modifies(a)\n    ensures(lambda: a.balance == 1)\n    a.balanse = 1\n|(a: Account) -> None", "cannot be changed"),
+    "frozen": ("    ensures(lambda r: r == 1)\n    p.x = 1\n    return p.x\n|(p: Point) -> int", "cannot be changed"),
+    "no_contract": ("    ensures(lambda r: r.y == p.y)\n    return p.moved(1)\n|(p: Point) -> Point", "no contract"),
+    "going": ("    modifies(a)\n    ensures(lambda: a.balance >= 0 or a.balance < 0)\n    for x in a.log:\n        a.log.append(x)\n|(a: Account) -> None", "loop goes through"),
+    "going_call": ("    modifies(a)\n    ensures(lambda: a.balance >= 0 or a.balance < 0)\n    for x in a.log:\n        a.put(1)\n|(a: Account) -> None", "loop goes through"),
+    "going_part": ("    modifies(g)\n    requires(g == [[1, 2]])\n    ensures(lambda r: r == 2)\n    n = 0\n    for x in g[0:][0]:\n        invariant(n >= 0)\n        if len(g[0]) < 5:\n            g[0].append(3)\n        n += 1\n    return n\n|(g: list[list[int]]) -> int", "loop goes through"),
+    "needs": ("    modifies(a)\n    ensures(lambda: a.owner == old(a.owner))\n    a.put(n)\n|(a: Account, n: int) -> None", "requires"),
+    "raised": ("    modifies(a)\n    ensures(lambda: a.owner == old(a.owner))\n    a.take(1)\n|(a: Account) -> None", "raises"),
+    "after_error": ("    modifies(a)\n    ensures(lambda: a.balance == old(a.balance))\n    try:\n        a.take(1)\n    except ValueError:\n        pass\n|(a: Account) -> None", "ensures"),
+    "in_error": ("    modifies(b)\n    requires(len(b.accounts) > 0)\n    ensures(lambda: b.main == old(b.main))\n    try:\n        b.accounts[0].take(1)\n    except ValueError:\n        pass\n|(b: Bank) -> None", "needs to be a variable"),
+    "result": ("    ensures(lambda r: r == a)\n    return a\n\n\ndef result(a: Account) -> int:\n    modifies(a)\n    ensures(lambda r: r == 1)\n    b = itself(a)\n    b.balance = 1\n    return a.balance\n|(a: Account) -> Account", "may be one of its arguments"),
+    "deleted": ("    modifies(a)\n    ensures(lambda: a.balance == 0)\n    del a.balance\n|(a: Account) -> None", "not supported"),
+}
+
+
+@pytest.mark.parametrize("name", BAD)
+def test_bad(name: str) -> None:
+    text, why = BAD[name]
+    body, head = text.rsplit("\n|", 1)
+    source = f"\n\ndef {'itself' if name == 'result' else name}{head.strip()}:\n{body}"
+    status, said = verdict(source, name)
+    assert status != "verified" and why in said, (status, said)
+
+
+@pytest.mark.parametrize("change", [
+    ("@dataclass\nclass A", "@dataclass(eq=False)\nclass A"),
+    ("@dataclass\nclass A", "@dataclass(order=True)\nclass A"),
+    ("    n: int", "    n: int\n\n    def __post_init__(self) -> None:\n        self.n = 1"),
+    ("    n: int", "    n: int\n\n    def __eq__(self, other: object) -> bool:\n        return True"),
+    ("class A:", "class A(Base):"),
+    ("def use", "@dataclass\nclass C(A):\n    pass\n\n\ndef use"),
+    ("def use", "def put(self: A) -> None:\n    self.n = 9\n\n\nA.add = put\n\n\ndef use"),
+    ("    def add", "    def add(self) -> None:\n        pass\n\n    def add"),
+    ("    def add", "    @staticmethod\n    def add"),
+])
+def test_classes_that_are_not_known(change: tuple[str, str]) -> None:
+    source = '''
+from dataclasses import dataclass
+from pyproven import ensures, modifies, old
+
+
+class Base:
+    pass
+
+
+@dataclass
+class A:
+    n: int
+
+    def add(self) -> None:
+        modifies(self)
+        ensures(lambda: self.n == old(self.n) + 1)
+        self.n += 1
+
+
+def use(a: A) -> None:
+    modifies(a)
+    ensures(lambda: a.n == old(a.n) + 1)
+    a.add()
+'''
+    assert {r.name: r.status for r in check(source)} == {"A.add": "verified", "use": "verified"}
+    assert change[0] in source
+    got = {r.name: r.status for r in check(source.replace(change[0], change[1], 1))}
+    assert got["use"] == "unsupported" and "verified" not in got.values(), got
+
+
+def test_holds() -> None:
+    from tests_classes_here import Counter
+
+    c = Counter(3)
+    assert holds(c.add, 2) == 5 and c.n == 5
+    with pytest.raises(ContractError, match="does not allow"):
+        holds(c.add, -1)
+    with pytest.raises(ContractError, match="changes self"):
+        holds(Counter.quiet, self=c)
+
+
+CART = '''
+from dataclasses import dataclass, field
+from pyproven import ensures, modifies, old, requires
+
+
+@dataclass
+class Cart:
+    owner: str
+    prices: list[int] = field(default_factory=list)
+
+    def add(self, n: int) -> None:
+        requires(n >= 0)
+        modifies(self)
+        ensures(lambda: len(self.prices) == len(old(self.prices)) + 1)
+        self.prices.append(n)
+'''
+
+
+@pytest.mark.parametrize("old, new, expected", [
+    ("self.prices.append(n)", "self.prices.append(n + 0)", []),
+    ("requires(n >= 0)", "requires(n >= 1)", ["weaker"]),
+    ("        self.prices.append(n)", "        self.prices.append(n)\n        self.owner = 'x'", ["weaker"]),
+    ("+ 1)", "+ 1 or n == 3)", ["weaker"]),
+    ("    owner: str", "    owner: int", ["review"]),
+])
+def test_diff(old: str, new: str, expected: list[str]) -> None:
+    from pyproven.diff import compare
+
+    assert old in CART
+    [c] = compare(CART.encode(), CART.replace(old, new).encode(), 5000)
+    assert c.name == "Cart.add" and [f.kind for f in c.findings] == expected, c.findings
+
+
+def test_written_tests(tmp_path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    import subprocess
+    import sys
+
+    (tmp_path / "cart.py").write_text(CART.replace("self.prices.append(n)", "self.prices.append(n)\n        if n == 7:\n            self.prices.clear()"))
+    run = lambda *a: subprocess.run([sys.executable, "-m", *a], cwd=tmp_path, capture_output=True, text=True)  # noqa: E731
+    assert run("pyproven", "check", "cart.py", "--tests", "test_cart.py").returncode == 1
+    written = (tmp_path / "test_cart.py").read_text()
+    assert "from cart import Cart" in written and "holds(Cart.add, self=Cart(" in written, written
+    out = run("pytest", "-q", "test_cart.py").stdout
+    assert "ContractError" in out and "1 failed" in out, out
+
+
+def test_a_remembered_proof_sees_a_changed_method(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    import subprocess
+    import sys
+
+    file = tmp_path / "a.py"
+    use = "\n\ndef use(cs: list[Cart]) -> None:\n    requires(len(cs) > 0)\n    modifies(cs)\n    ensures(lambda: cs[0].owner == old(cs)[0].owner)\n    cs[0].add(1)\n"
+    for body, ok in ((CART, True), (CART, True), (CART + "        self.owner = 'x'\n", False), (CART, True)):
+        file.write_text(body + use)
+        r = subprocess.run([sys.executable, "-m", "pyproven", "check", "a.py"], cwd=tmp_path, capture_output=True, text=True)
+        assert (r.returncode == 0) == ok, r.stdout

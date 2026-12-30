@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import builtins
 import inspect
 import os
@@ -11,6 +12,7 @@ import textwrap
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
+from dataclasses import is_dataclass
 from typing import Any
 
 
@@ -76,6 +78,8 @@ def holds(f: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
     An error that the function should not raise comes through as it is. Gives back the result, or None after an error that
     the contract asks for.
     """
+    if inspect.ismethod(f):
+        f, args = f.__func__, (f.__self__, *args)
     tree = ast.parse(textwrap.dedent(inspect.getsource(f))).body[0]
     if not isinstance(tree, ast.FunctionDef | ast.AsyncFunctionDef):
         raise TypeError(f"{f} is not a function with a contract")
@@ -103,6 +107,8 @@ def holds(f: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
     with checked():
         try:
             result = f(*given.args, **given.kwargs)
+            if inspect.iscoroutine(result):
+                result = asyncio.run(result)
         except expected as e:
             if type(e) in expected:
                 return None
@@ -117,6 +123,6 @@ def holds(f: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
             raise ContractError(f"{f.__name__} promises {ast.unparse(x.body)}, but the result is {result!r}")
     changed = {ast.unparse(x) for xs in contracts["modifies"] for x in xs}
     for name, was in before.items():
-        if name not in changed and isinstance(was, list | dict | set) and was != now[name]:
+        if name not in changed and (isinstance(was, list | dict | set) or is_dataclass(was)) and was != now[name]:
             raise ContractError(f"{f.__name__} changes {name} without saying so")
     return result

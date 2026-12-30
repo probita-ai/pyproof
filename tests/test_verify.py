@@ -286,7 +286,7 @@ class C:
     def no_method(self, n: int) -> int:
         ensures(lambda r: r == n)
         return n
-async def no_async(n: int) -> int:
+async def no_async(n: list[int]) -> list[int]:
     ensures(lambda r: r == n)
     return n
 @cache

@@ -249,7 +249,7 @@ def ok_point(p: P) -> P:
 def bad_none_unchecked(n: int | None) -> int:
     ensures(lambda r: n is not None and r == n + 1)
     return n + 1
-def no_changing_class(q: Q) -> int:
+def ok_class_that_can_change(q: Q) -> int:
     ensures(lambda r: r == q.x)
     return q.x
 """) == []

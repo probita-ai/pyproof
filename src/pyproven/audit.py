@@ -95,7 +95,7 @@ def body_changes(f: Function) -> Iterator[Swap]:
 
 
 def run(f: Function) -> Run:
-    return Run(f, Report(f.node.name, 0), 1000, dry=True).go()
+    return Run(f, Report(f.name, 0), 1000, dry=True).go()
 
 
 def holds_dict(t: Type) -> bool:
@@ -154,6 +154,7 @@ def audited(m: Module, timeout: int) -> list[Audit]:
             do()
             m.project.makes_new.clear()
             m.project.compares.clear()
+            m.project.touched.clear()
             try:
                 report = Report(name, 0)
                 Run(f, report, min(timeout, 2000)).go()
@@ -166,6 +167,7 @@ def audited(m: Module, timeout: int) -> list[Audit]:
                 undo()
                 m.project.makes_new.clear()
                 m.project.compares.clear()
+                m.project.touched.clear()
             if answer == "no":
                 r.harmless += 1
             else:

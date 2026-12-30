@@ -71,6 +71,9 @@ class Project:
         # Filled in by the verifier.
         self.makes_new: dict[Function, bool] = {}
         self.compares: dict[Function, bool] = {}
+        self.touched: dict[Function, set[tuple[str, int]]] = {}
+        # The methods of each class that have a contract, or why one cannot be used.
+        self.methods: dict[Type, dict[str, Function | str]] = {}
         self.runs: dict[Function, Run | Done] = {}
         # Which file imports from which, and the folder that the import started from if it was not a relative one.
         self.edges: list[tuple[Module, Module, Path | None]] = []
@@ -519,7 +522,7 @@ class Project:
 
     def copies(self, m: Module, t: Type) -> str | None:
         """Why Python can have two classes for one that is in this type, which are never equal, as this file sees it."""
-        if t.kind == "record" and t.home:
+        if t.kind in ("record", "object") and t.home:
             if m.path and t.home == str(m.path):
                 # `python app.py` runs it under another name than `import app` in the other file does.
                 return f"it uses `{t.name}` from this file, which Python loads again when that file imports it"

@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 import z3
 
 from .module import Failure, Function, Module, Report, Unsupported
-from .types import FLOAT, INT, NONE, Names, Type, changeable, choose, equal, facts, fresh, has_var, is_nothing, nothing, payload, show, some
+from .types import CHANGING, FLOAT, INT, NONE, Names, Type, changeable, choose, equal, facts, fresh, has_var, is_nothing, nothing, payload, show, some
 
 Heap = dict[int, z3.ExprRef]
 
@@ -121,12 +121,16 @@ class Values:
         self.packed: list[tuple[int, z3.ExprRef]] = []
         # How many lists inside others the current statement has looked at and may still be holding.
         self.views = 0
-        # What the loops around this go through.
-        self.going: list[int] = []
+        # What the loops around this go through, with the field if it is a part of an object. -1 if it is not known what it is.
+        self.going: list[tuple[int, int | None]] = []
+        # The fields of parameters that this changes, by the name of the parameter and their place.
+        self.touched: set[tuple[str, int]] = set()
         # Whether every result is a list, dict or set that nothing else has.
         self.new = True
         # Whether this looks at which values of an unknown type are equal.
         self.compares = False
+        # The calls of async functions that were waited for.
+        self.found_waiting: set[ast.expr] = set()
         self.result: tuple[Type, z3.ExprRef] | None = None
 
     def fresh(self, name: str, t: Type, st: State) -> z3.ExprRef:
@@ -156,7 +160,7 @@ class Values:
             return V(v.t, v.e) if isinstance(v, V) else v
         if v.inner and self.tracking:
             raise Unsupported(at, f"this also belongs to something else, where changes would go unseen; make a copy, such as list(...): {ast.unparse(at)}")
-        return self.keep(v.t, v.e, st, v.inner) if v.t.kind in ("list", "dict", "set") else v
+        return self.keep(v.t, v.e, st, v.inner) if v.t.kind in CHANGING else v
 
     def placed(self, v: Value, at: ast.AST, st: State) -> V:
         """A value about to be put inside another one."""
