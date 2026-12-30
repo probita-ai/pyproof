@@ -7,7 +7,7 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .module import Function, Module, Report
+from .module import Function, Module, Report, dotted
 from .project import Files, load
 from .verify import check, makes_new, prove
 
@@ -132,7 +132,7 @@ def changes(old: Module, new: Module, now: bytes, timeout: int) -> list[Change]:
             c.findings.append(Finding("weaker", "what it returns may now be one of its arguments, or be shared with one"))
         c.findings += [Finding("weaker", f"it may now change `{x}`") for x in g.modifies if x not in f.modifies and x in f.params]
         used = {r for r in {**old.records, **new.records} if old.records.get(r) != new.records.get(r) or old.defaults.get(r, {}).keys() != new.defaults.get(r, {}).keys() or any(ast.dump(v) != ast.dump(new.defaults[r][k]) for k, v in old.defaults.get(r, {}).items())}
-        mentioned = {n.id for n in ast.walk(f.node) if isinstance(n, ast.Name)}
+        mentioned = {dotted(n) for n in ast.walk(f.node) if isinstance(n, (ast.Name, ast.Attribute))}
         if ast.unparse(f.node.args) != ast.unparse(g.node.args) or f.ret != g.ret or used & mentioned:
             c.findings.append(Finding("review", "its parameters, its result or a class it uses changed, so the contracts cannot be compared"))
             continue

@@ -16,7 +16,7 @@ from pathlib import Path
 import z3
 
 from .expressions import Expressions, Span
-from .module import ERRORS, Failure, Function, Module, Report, Unsupported, argument, bound_names, contract_call, refuse
+from .module import ERRORS, Failure, Function, Module, Report, Unsupported, argument, bound_names, contract_call, dotted, refuse
 from .project import Files, load
 from .types import INT, NONE, STR, Type, changeable, make, part, size
 from .values import NOTHING, Frame, NeedsTracking, Ref, State, V, Value
@@ -770,7 +770,7 @@ def makes_new(g: Function) -> bool:
         found, todo = {g}, [g]
         while todo:
             f = todo.pop()
-            more = {h for n in ast.walk(f.node) if isinstance(n, ast.Name) and (h := f.home.functions.get(n.id))} - found
+            more = {h for n in ast.walk(f.node) if isinstance(n, (ast.Name, ast.Attribute)) and (h := f.home.functions.get(dotted(n) or ""))} - found
             found |= more
             todo += more
         # Take it for granted at first, so that recursion works, and give up on those that turn out not to.

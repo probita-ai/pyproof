@@ -193,7 +193,7 @@ def part(t: Thing, name: str, reader: Module) -> set[Thing]:
 def plain(m: Module, name: str) -> bool:
     """Whether checked functions cannot notice what a file has under this name."""
     if name.startswith("__") and name.endswith("__"):
-        return name not in ("__path__", "__builtins__", "__class__", "__dict__")
+        return name not in ("__path__", "__getattr__", "__builtins__", "__class__", "__dict__")
     return not (hasattr(builtins, name) or name in m.contracts or name in m.imports or name in m.inside or name in m.defined or m.means.get(name) or m.star)
 
 
