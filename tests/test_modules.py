@@ -205,6 +205,15 @@ def test_relative_imports_one_after_another(tmp_path: Path) -> None:
     assert look(tmp_path, "app.py")["use"] == ("verified", "")
 
 
+@pytest.mark.parametrize("name, dots", [("shop/cli.py", "."), ("shop/__main__.py", "."), ("shop/tests/test_s.py", "..")])
+def test_scripts_elsewhere_make_no_difference(tmp_path: Path, name: str, dots: str) -> None:
+    size = HEAD + "from .models import Item\ndef size(x: Item) -> int:\n    ensures(lambda r: r == x.price)\n    return x.price\n"
+    app = HEAD + f"from {dots}services import size\nfrom shop.models import Item\ndef use() -> int:\n    ensures(lambda r: r == 1)\n    return size(Item(1))\n"
+    write(tmp_path, {"shop/__init__.py": "", "shop/tests/__init__.py": "", "shop/models.py": ITEM, "shop/services.py": size, name: app})
+    write(tmp_path, {"tools/__init__.py": "", "tools/a.py": "", "tools/b.py": "import a\n"})
+    assert main(["check", str(tmp_path)]) == 0
+
+
 def test_unrelated_files_make_no_difference(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     app = "from ns.shop.mid import same\n" + HEAD + "def use() -> bool:\n    ensures(lambda r: r == True)\n    return same()\n"
     write(tmp_path, {"ns/shop/__init__.py": "", "ns/shop/models.py": ITEM, "ns/shop/mid.py": SAME.replace("from shop", "from ns.shop"), "app.py": app})

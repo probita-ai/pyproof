@@ -537,9 +537,11 @@ class Project:
             # Where the imports of each package start from, in any program.
             known: dict[Path, set[Path]] = {}
             for _, x, base in self.edges:
-                if base and x.path:
+                # A script that imports what is next to it says nothing about how others import a package.
+                if base and x.path and self.outside(x.path).is_relative_to(base):
                     known.setdefault(self.outside(x.path), set()).add(base)
-            for x in self.everything:
+            # In a fixed order, since any file of a cycle can be the first.
+            for x in sorted(self.everything, key=lambda m: str(m.path)):
                 parts = frozenset(self.running(x))
                 # A program starts with a file that nothing else imports, or that only those do which it imports itself.
                 if users[x] <= parts and parts not in done:
