@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 import z3
 
-from .module import BUILTINS, CONTRACTS, Function, Unsupported
+from .module import BUILTINS, CONTRACTS, Function, Unsupported, dotted
 from .types import BOOL, FLOAT, INT, KEYS, NONE, STR, Type, changeable, facts, has_float, is_nothing, make, part, payload, size, some, nothing, sort, text
 from .values import NOTHING, NeedsTracking, Ref, State, V, Value, Values
 
@@ -147,6 +147,8 @@ class Expressions(Values):
                     b = self.ev(e.orelse, st, hint)
                 return self.either(test, a, b, e, st)
             case ast.Attribute():
+                if name := self.elsewhere(e, st):
+                    raise Unsupported(e, f"`{name}` cannot be used: {self.m.unknown.get(name, 'functions and classes can only be called')}")
                 v = self.ev(e.value, st)
                 if v.t.kind == "record" and e.attr in v.t.fields:
                     i = v.t.fields.index(e.attr)
@@ -161,6 +163,8 @@ class Expressions(Values):
             case ast.Call(func=ast.Name(id=name)):
                 return self.call(name, e, st, hint)
             case ast.Call(func=ast.Attribute()):
+                if name := self.elsewhere(e.func, st):
+                    return self.call(name, e, st, hint)
                 return self.method(e, e.func, st)
         raise Unsupported(e, f"{type(e).__name__} is not supported yet: {ast.unparse(e)}")
 
@@ -596,6 +600,13 @@ class Expressions(Values):
             raise Unsupported(e, f"`{name}` cannot be used: {bad}" if bad else f"`{name}` has no contract that is known here")
         self.code(e, f"call `{name}`")
         return self.apply(name, g, e, st)
+
+    def elsewhere(self, e: ast.Attribute, st: State) -> str | None:
+        """The name of something in another file, such as `prices.total`, unless `prices` is a variable here."""
+        name = dotted(e)
+        if name is None or (first := name.split(".")[0]) in self.local or first in st.env:
+            return None
+        return name if name in self.m.functions or name in self.m.records or name in self.m.unknown else None
 
     def apply(self, name: str, g: Function, e: ast.Call, st: State) -> Value:
         raise NotImplementedError

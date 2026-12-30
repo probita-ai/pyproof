@@ -81,7 +81,7 @@ In a GitHub workflow, this does both `check` and, on pull requests, `diff`:
 
 ```yaml
 - uses: actions/checkout@v7
-- uses: probita-ai/pyproven@v0.5.0
+- uses: probita-ai/pyproven@v0.6.0
   with:
     paths: src
 ```
@@ -110,11 +110,11 @@ from pyproven.std.lists import index_of, swap
 - `len`, `abs`, `min`, `max`, `str`, `list(d)` for the keys of a dict or set, and copies with `list(xs)`, `dict(d)`, `set(s)` or `.copy()`
 - On lists: `append`, `extend`, `pop()`, `clear`, `xs[i] = x`, `+=`. On dicts: `d[k] = v`, `del d[k]`, `get`, `pop`, `clear`. On sets: `add`, `remove`, `discard`, `clear`
 - On texts: `startswith`, `endswith`, `find`, `removeprefix`, `removesuffix`
-- Calls to functions with contracts in the same file, in other files of the project, and in `pyproven.std`
+- Calls to functions with contracts in the same file, in other files of the project, and in `pyproven.std`, by name or through the file as in `prices.total(x)`
 
 Anything else is refused with the line it is on. It is never guessed.
 
-Not supported yet: `finally`, classes that change, functions as arguments, generic functions, `async`, calls through a module as in `prices.total(x)`, comparing texts with `<`, and changing a list inside a list. A whole number and a float can't be mixed, except for numbers written in the code, as in `x / 2`.
+Not supported yet: `finally`, classes that change, functions as arguments, generic functions, `async`, comparing texts with `<`, and changing a list inside a list. A whole number and a float can't be mixed, except for numbers written in the code, as in `x / 2`.
 
 ## Errors that are handled
 
@@ -139,15 +139,22 @@ A handler takes the errors of `raise`, of functions with `raises`, and of `d[k]`
 ## Other files
 
 ```python
+from shop import prices
 from shop.models import Item
-from shop.prices import total
+
+def cost(item: Item) -> int:
+    ensures(lambda r: r == item.price * 2)
+    return prices.total(item, 2)
 ```
 
-Functions with contracts and frozen dataclasses can be imported by name, also with `as`, with a relative import such as `from .prices import total`, and through an `__init__.py`. A function from another file is proved in that file. If it isn't proved, what uses it is `conditional`.
+Functions with contracts and frozen dataclasses can be imported by name, also with `as`, with a relative import such as `from .prices import total`, and through an `__init__.py`. They can also be used through their file, as `prices.total(...)` after `from shop import prices` or `import shop.prices as prices`, and as `shop.prices.total(...)` after `import shop.prices`. The same goes for types, as in `item: models.Item`. A function from another file is proved in that file. If it isn't proved, what uses it is `conditional`.
 
 - Imports are looked up from the folder of the file, from each folder above it up to the one with `.git`, or else the last one with `pyproject.toml` or `setup.py`, and from `src` next to those
 - If more than one file fits, or none, using the name is refused. So is anything from a file that Python would load twice, as `shop.models` and as `src.shop.models`, or from a package that changes its `__path__`
 - A function in an `__init__.py` can't have the name of a file or folder in that package, unless it comes from that file. Python replaces it when that file is imported
+- `shop.prices.total(...)` needs `import shop.prices` in the same file, or in `shop/__init__.py` an import such as `from . import prices`. With only `import shop`, that file may not be loaded
+- If the `__init__.py` of a package gives another meaning to the name of one of its files, using that file as `shop.prices` is refused
+- Contracts themselves are always imported by name, as in `from pyproven import requires`
 - Imports must be at the top level of the file, not inside `if` or `try`
 
 ## Limits
@@ -169,8 +176,8 @@ uv venv && uv pip install -e . pytest
 .venv/bin/pytest
 ```
 
-`tests/fuzz.py` and `tests/fuzz_values.py` write random functions, run them, and report any proof that a real run contradicts.
+`tests/fuzz.py` and `tests/fuzz_values.py` write random functions, run them, and report any proof that a real run contradicts. `tests/fuzz_modules.py` does the same with random files and imports.
 
 `python scripts/site.py` writes the documentation to `site/`. It is made from this file and from the library, and published on each push to `main`.
 
-To release, change the version in `pyproject.toml`, `action.yml` and the workflow example above on a branch, merge it, then push a tag such as `v0.5.0` from `main`. A workflow runs the tests and publishes that version to PyPI.
+To release, change the version in `pyproject.toml`, `action.yml` and the workflow example above on a branch, merge it, then push a tag such as `v0.6.0` from `main`. A workflow runs the tests and publishes that version to PyPI.

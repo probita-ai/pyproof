@@ -24,6 +24,7 @@ jobs:
       - run: .venv/bin/pytest -q
       - run: .venv/bin/python tests/fuzz.py --count 200
       - run: .venv/bin/python tests/fuzz_values.py --count 150
+      - run: .venv/bin/python tests/fuzz_modules.py --count 1000
       - run: .venv/bin/python -m build
       - uses: actions/upload-artifact@v4
         with:

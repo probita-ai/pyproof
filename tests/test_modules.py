@@ -1,0 +1,194 @@
+"""Functions and classes used through a file that is imported as a whole, as in `prices.total(x)`."""
+
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from test_files import HEAD, ITEM, ONE, look, status, write
+
+from pyproven.cli import main
+from pyproven.verify import check
+
+TWO = ONE.replace("one", "two").replace("1", "2")
+
+
+def use(call: str) -> str:
+    return HEAD + f"def use() -> int:\n    ensures(lambda r: r == 1)\n    return {call}()\n"
+
+
+def python(top: Path, name: str = "app.py") -> object:
+    """What Python gives for it, or the error."""
+    code = f"import sys, runpy; sys.path[:0] = [{str(top)!r}, {str(top / 'src')!r}]; print(runpy.run_path({str(top / name)!r})['use']())"
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    return r.stdout.strip() if not r.returncode else r.stderr.strip().splitlines()[-1]
+
+
+PACK = {"shop/__init__.py": "", "shop/lib.py": ONE}
+
+
+@pytest.mark.parametrize(
+    "line, call, files",
+    [
+        ("import lib", "lib.one", {"lib.py": ONE}),
+        ("import lib as z", "z.one", {"lib.py": ONE}),
+        ("import shop.lib", "shop.lib.one", PACK),
+        ("import shop.lib", "shop.lib.one", {"shop/lib.py": ONE}),
+        ("import shop.lib as z", "z.one", PACK),
+        ("import shop.lib as z", "z.one", {"src/shop/lib.py": ONE}),
+        ("from shop import lib", "lib.one", PACK),
+        ("from shop import lib as z", "z.one", PACK),
+        ("from shop import lib", "lib.one", {"shop/lib.py": ONE}),
+        ("import shop.lib\nimport shop.other", "shop.lib.one", {**PACK, "shop/other.py": TWO}),
+        ("import shop\nimport shop.other, shop.lib", "shop.lib.one", {**PACK, "shop/other.py": TWO}),
+        ("import shop", "shop.one", {"shop/__init__.py": "from .lib import one\n", "shop/lib.py": ONE}),
+        ("import shop", "shop.uno", {"shop/__init__.py": "from .lib import one as uno\n", "shop/lib.py": ONE}),
+        ("import shop", "shop.lib.one", {"shop/__init__.py": "from . import lib\n", "shop/lib.py": ONE}),
+        ("import shop", "shop.lib.one", {"shop/__init__.py": "from shop import lib\n", "shop/lib.py": ONE}),
+        ("import shop.lib", "shop.lib.one", {"shop/__init__.py": "from . import lib\n", "shop/lib.py": ONE}),
+        ("import shop", "shop.z.one", {"shop/__init__.py": "from . import lib as z\n", "shop/lib.py": ONE}),
+        ("import mid", "mid.lib.one", {"mid.py": "import lib\n", "lib.py": ONE}),
+        ("from mid import lib", "lib.one", {"mid.py": "import lib\n", "lib.py": ONE}),
+        ("from mid import z", "z.one", {"mid.py": "import shop.lib as z\n", **PACK}),
+        ("import mid", "mid.shop.lib.one", {"mid.py": "import shop.lib\n", **PACK}),
+        ("import a.b.c", "a.b.c.one", {"a/__init__.py": "", "a/b/__init__.py": "", "a/b/c.py": ONE}),
+        ("import a.b.c", "a.b.c.one", {"a/b/c.py": ONE}),
+    ],
+)
+def test_ways_to_import(tmp_path: Path, line: str, call: str, files: dict[str, str]) -> None:
+    assert status(tmp_path, {"app.py": line + "\n" + use(call), **files}) == ("verified", "")
+    assert python(tmp_path) == "1"
+    # What it says matters: this is not what the function promises.
+    wrong = use(call).replace("r == 1", "r == 2")
+    assert status(tmp_path, {"app.py": line + "\n" + wrong, **files})[0] == "not proved"
+
+
+def test_relative_imports(tmp_path: Path) -> None:
+    write(tmp_path, {**PACK, "shop/app.py": "from . import lib\n" + use("lib.one"), "shop/in/__init__.py": "", "shop/in/app.py": "from .. import lib as z\n" + use("z.one")})
+    assert look(tmp_path, "shop/app.py")["use"] == look(tmp_path, "shop/in/app.py")["use"] == ("verified", "")
+    # A package that uses its own files.
+    write(tmp_path, {"shop/__init__.py": "from . import lib\n" + use("lib.one")})
+    assert look(tmp_path, "shop/__init__.py")["use"] == ("verified", "")
+
+
+FAKE = "class Fake:\n    one = staticmethod(lambda: 7)\n"
+
+
+@pytest.mark.parametrize(
+    "line, call, files, why",
+    [
+        # The package has something else under the name of its file.
+        ("import shop.lib", "shop.lib.one", {"shop/__init__.py": f"from . import lib\n{FAKE}lib = Fake\n", "shop/lib.py": ONE}, "another meaning"),
+        ("import shop.lib", "shop.lib.one", {"shop/__init__.py": f"import shop.lib\n{FAKE}lib = Fake\n", "shop/lib.py": ONE}, "another meaning"),
+        ("import shop.lib as z", "z.one", {"shop/__init__.py": f"from . import lib\n{FAKE}lib = Fake\n", "shop/lib.py": ONE}, "another meaning"),
+        ("from shop import lib", "lib.one", {"shop/__init__.py": f"from . import lib\n{FAKE}lib = Fake\n", "shop/lib.py": ONE}, "also the name of a file"),
+        ("import shop.lib", "shop.lib.one", {"shop/__init__.py": "from .lib import lib\n", "shop/lib.py": ONE + "lib = 3\n"}, "another meaning"),
+        ("import shop.lib", "shop.lib.one", {"shop/__init__.py": "from .lib import *\n", "shop/lib.py": ONE + "lib = 3\n"}, "import *"),
+        # Something else changes it.
+        ("import shop.lib\nfrom fake import Fake\nshop.lib = Fake", "shop.lib.one", {**PACK, "fake.py": FAKE}, "can change"),
+        ("import shop.lib\nimport fake", "shop.lib.one", {**PACK, "fake.py": f"import shop\n{FAKE}shop.lib = Fake\n"}, "can change"),
+        ("import shop.lib\nimport fake", "shop.lib.one", {"shop/lib.py": ONE, "fake.py": f"import shop.lib\n{FAKE}shop.lib = Fake\n"}, "can change"),
+        ("import lib\nlib.one = lambda: 7", "lib.one", {"lib.py": ONE}, "can change"),
+        ("import lib\nimport fake", "lib.one", {"lib.py": ONE, "fake.py": "import lib\nsetattr(lib, 'one', lambda: 7)\n"}, "can change"),
+        ("import mid\nimport fake", "mid.lib.one", {"mid.py": "import lib\n", "lib.py": ONE, "fake.py": f"import mid\n{FAKE}mid.lib = Fake\n"}, "can change"),
+        # The name in this file has another meaning.
+        ("import lib\nfrom fake import Fake as lib", "lib.one", {"lib.py": ONE, "fake.py": FAKE}, "another meaning in app.py"),
+        ("import lib\nif True:\n    from fake import Fake as lib", "lib.one", {"lib.py": ONE, "fake.py": FAKE}, "another meaning in app.py"),
+        ("import lib\nimport fake as lib", "lib.one", {"lib.py": ONE, "fake.py": TWO.replace("two", "one")}, "another meaning in app.py"),
+        ("import shop.lib\nimport fake as shop", "shop.lib.one", {**PACK, "fake.py": "import other as lib\n", "other.py": TWO.replace("two", "one")}, "another meaning in app.py"),
+        # Not certain to be there.
+        ("import shop", "shop.lib.one", PACK, "does not import"),
+        ("import shop.other", "shop.lib.one", {**PACK, "shop/other.py": TWO}, "does not import"),
+        ("import shop.other", "shop.lib.one", {"shop/lib.py": ONE, "shop/other.py": TWO}, "does not import"),
+        ("import lib", "lib.one", {"lib.py": ONE, "src/lib.py": TWO}, "could be"),
+        # `shop` is one thing when this file is run, and `shop.lib` is in another one.
+        ("from in_.mid import shop", "shop.one", {"in_/mid.py": "import shop.lib\n", "in_/shop.py": ONE, "shop/lib.py": ONE}, "could be found"),
+        ("import lib", "lib.two", {"lib.py": ONE}, "not a function with a contract"),
+        ("import lib", "lib.one.two", {"lib.py": ONE}, "is not a file"),
+        ("import lib", "lib", {"lib.py": ONE}, ""),
+        ("import math", "math.floor", {}, "belongs to Python"),
+        ("import numpy as np", "np.linalg.norm", {}, "no file for numpy"),
+        # Python runs it twice.
+        ("import shop.lib\nimport other", "shop.lib.one", {"src/shop/lib.py": ONE, "other.py": "import src.shop.lib\n"}, "two names"),
+    ],
+)
+def test_what_is_not_certain_is_refused(tmp_path: Path, line: str, call: str, files: dict[str, str], why: str) -> None:
+    got = status(tmp_path, {"app.py": line + "\n" + use(call), **files})
+    assert got[0] == "unsupported" and why in got[1], got
+
+
+def test_variables_come_first(tmp_path: Path) -> None:
+    text = "import lib\n" + HEAD + "def use(lib: list[int]) -> int:\n    modifies(lib)\n    ensures(lambda r: r == 1)\n    lib.clear()\n    lib.append(1)\n    return len(lib)\ndef late() -> int:\n    ensures(lambda r: r == 1)\n    x = lib.one()\n    lib = [1]\n    return x\n"
+    write(tmp_path, {"app.py": text, "lib.py": ONE})
+    got = look(tmp_path, "app.py")
+    assert got["use"] == ("verified", "") and got["late"][0] == "unsupported"
+
+
+def test_classes(tmp_path: Path) -> None:
+    lib = "from . import models\n" + HEAD + "def cost(x: models.Item, tax: int = 0) -> int:\n    requires(x.count >= 0)\n    ensures(lambda r: r == x.price * x.count + tax)\n    return x.price * x.count + tax\n"
+    box = "from dataclasses import dataclass\nimport shop.models\n@dataclass(frozen=True)\nclass Box:\n    item: shop.models.Item\n"
+    app = "import shop.models as m\nfrom shop import lib, box\n" + HEAD
+    app += "def use(n: int, xs: list[m.Item]) -> int:\n    ensures(lambda r: r == n * 2 + 1)\n    b: box.Box = box.Box(m.Item(n, count=2))\n    return lib.cost(b.item, tax=1)\n"
+    app += "def new(n: int) -> m.Item:\n    ensures(lambda r: r == m.Item(n, 1))\n    return m.Item(n)\n"
+    app += "def bad(n: int) -> int:\n    ensures(lambda r: r == 0)\n    return lib.cost(m.Item(n, -1))\n"
+    app += "def odd(x: m.Thing) -> int:\n    ensures(lambda r: r == 0)\n    return 0\n"
+    write(tmp_path, {"shop/__init__.py": "", "shop/models.py": ITEM, "shop/lib.py": lib, "shop/box.py": box, "app.py": app})
+    got = look(tmp_path, "app.py")
+    assert got["use"] == got["new"] == ("verified", "") and got["bad"][0] == "not proved" and got["odd"][0] == "unsupported"
+    assert look(tmp_path, "shop/lib.py")["cost"] == ("verified", "")
+
+
+def test_errors_and_changes(tmp_path: Path) -> None:
+    lib = HEAD + "def take(xs: list[int]) -> int:\n    modifies(xs)\n    raises(ValueError, len(xs) == 0)\n    ensures(lambda r: len(xs) == len(old(xs)) - 1)\n    if len(xs) == 0:\n        raise ValueError('empty')\n    return xs.pop()\ndef same(xs: list[int]) -> list[int]:\n    ensures(lambda r: r == xs)\n    return xs\n"
+    lib = lib.replace("import decreases", "import old, decreases")
+    app = "import lib\n" + HEAD
+    app += "def good(xs: list[int]) -> int:\n    modifies(xs)\n    requires(len(xs) == 2)\n    ensures(lambda r: r == 1)\n    lib.take(xs)\n    return len(xs)\n"
+    app += "def handled(xs: list[int]) -> int:\n    modifies(xs)\n    ensures(lambda r: len(xs) == 0 or r != 0)\n    try:\n        lib.take(xs)\n    except ValueError:\n        return 0\n    return 1\n"
+    app += "def quiet(xs: list[int]) -> int:\n    requires(len(xs) > 0)\n    ensures(lambda r: True)\n    return lib.take(xs)\n"
+    app += "def may(xs: list[int]) -> int:\n    modifies(xs)\n    ensures(lambda r: True)\n    return lib.take(xs)\n"
+    # What `same` returns is not a new list, also when it is reached through the file.
+    app += "def lent(xs: list[int]) -> list[int]:\n    ensures(lambda r: r == xs)\n    return lib.same(xs)\n"
+    app += "def alias(xs: list[int]) -> int:\n    modifies(xs)\n    requires(len(xs) == 1)\n    ensures(lambda r: r == 1)\n    ys = lent(xs)\n    ys.append(1)\n    return len(xs)\n"
+    write(tmp_path, {"lib.py": lib, "app.py": app})
+    got = {n: s for n, (s, _) in look(tmp_path, "app.py").items()}
+    assert got == {"good": "verified", "handled": "not proved", "quiet": "unsupported", "may": "not proved", "lent": "verified", "alias": "unsupported"}
+
+
+def test_other_functions_must_be_proved(tmp_path: Path) -> None:
+    assert status(tmp_path, {"app.py": "import lib\n" + use("lib.one"), "lib.py": ONE.replace("return 1", "return 2")}) == ("conditional", "it relies on one in lib.py, which is not proved")
+
+
+def test_functions_that_call_each_other_may_not_end(tmp_path: Path) -> None:
+    f = "def {}(n: int) -> int:\n    decreases(n)\n    requires(n >= 0)\n    ensures(lambda r: r == 0)\n    return {}(n)\n"
+    write(tmp_path, {"a.py": "import b\n" + HEAD + f.format("f", "b.g"), "b.py": "import a\n" + HEAD + f.format("g", "a.f")})
+    for name in ("a.py", "b.py"):
+        [r] = check((tmp_path / name).read_bytes(), path=tmp_path / name)
+        assert (r.status, r.terminates) == ("verified", False)
+
+
+def test_the_library(tmp_path: Path) -> None:
+    app = "import pyproven.std.lists as ls\n" + HEAD + "def use(xs: list[int]) -> int:\n    ensures(lambda r: r == 0)\n    return len(ls.take(xs, 0))\n"
+    assert status(tmp_path, {"app.py": app}) == ("verified", "")
+    app = "from pyproven.std import ints\n" + HEAD + "def use(x: int) -> int:\n    ensures(lambda r: 0 <= r <= 9)\n    return ints.clamp(x, 0, 9)\n"
+    assert status(tmp_path, {"app.py": app}) == ("verified", "")
+
+
+def test_contracts_through_a_file_are_not_missed(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    write(tmp_path, {"lib.py": ONE, "app.py": "import lib\ndef f(x: int) -> int:\n    lib.requires(x > 0)\n    return x\n"})
+    assert main(["check", str(tmp_path / "app.py")]) != 0
+    assert "import contracts by name" in capsys.readouterr().out
+
+
+def test_diff_sees_a_changed_class(tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    app = "import models\n" + HEAD + "def use(n: int) -> int:\n    ensures(lambda r: r == models.Item(n).count)\n    return models.Item(n).count\n"
+    write(tmp_path, {"models.py": ITEM, "app.py": app})
+    monkeypatch.chdir(tmp_path)
+    git = lambda *a: subprocess.run(["git", "-c", "user.name=a", "-c", "user.email=a@example.com", *a], check=True, capture_output=True)  # noqa: E731
+    git("init", "-q")
+    git("add", ".")
+    git("commit", "-qm", "one")
+    assert main(["diff", "--base", "HEAD", "app.py"]) == 0
+    write(tmp_path, {"models.py": ITEM.replace("= 1", "= 2")})
+    capsys.readouterr()
+    main(["diff", "--base", "HEAD", "app.py"])
+    assert "class it uses changed" in capsys.readouterr().out

@@ -122,6 +122,15 @@ def bound_names(node: ast.AST) -> Iterator[str]:
         yield from bound_names(child)
 
 
+def dotted(node: ast.AST) -> str | None:
+    """`shop.prices.total` as it is written, if that is all this is."""
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    return ".".join([node.id, *reversed(parts)]) if isinstance(node, ast.Name) else None
+
+
 def patches(tree: ast.Module) -> ast.AST | None:
     """Code that plainly changes functions or builtins behind their names. Not every way of doing so can be seen."""
     # Classes without a decorator cannot be used by checked functions.
@@ -164,6 +173,9 @@ class Module:
             warnings.simplefilter("ignore")
             compile(source, "<file>", "exec", dont_inherit=True)
         self.bound: Counter[str] = Counter(n for s in self.tree.body for n in bound_names(s))
+        # Without what the files of a package add to it.
+        self.given = Counter(self.bound)
+        # These three also have names such as `shop.prices.total`, for what is in a file that is imported as a whole.
         self.functions: dict[str, Function] = {}
         self.reports: dict[str, Report] = {}
         # Contracts in places where they cannot be checked.
@@ -171,8 +183,11 @@ class Module:
         self.contracts: set[str] = set()
         self.records: dict[str, Type] = {}
         self.defaults: dict[str, dict[str, ast.expr]] = {}
-        # Each name imported at the top level: the file it comes from, or why that is not known, and its name there.
+        # Each name imported at the top level: the file it comes from, or why that is not known, and its name there. That is
+        # empty if it is the file itself.
         self.imports: dict[str, tuple[Module | str, str]] = {}
+        # What `import shop.prices` gives each name: the parts, and whether the name is for the last of them, as with `as`.
+        self.whole: dict[str, list[tuple[list[str], bool]]] = {}
         # Why an imported name cannot be used.
         self.unknown: dict[str, str] = {}
         # Names that may stand for a file of this project or something in one, for finding what changes those.
@@ -198,11 +213,16 @@ class Module:
             # Contracts under another name would be missed, and a missed contract looks like a passed one.
             renamed = isinstance(s, ast.ImportFrom) and s.module == "pyproven" and (s not in self.tree.body or any(a.asname not in (None, a.name) or a.name == "*" for a in s.names))
             renamed |= isinstance(s, ast.ImportFrom) and (s.module or "").startswith("pyproven.") and any(a.name in CONTRACTS or a.name == "*" for a in s.names)
-            if renamed or (isinstance(s, ast.Import) and any(a.name.split(".")[0] == "pyproven" for a in s.names)):
+            if renamed or (isinstance(s, ast.Import) and any(a.name.split(".")[0] == "pyproven" and not (a.asname and a.name.startswith("pyproven.std.")) for a in s.names)):
                 raise ValueError(f"line {s.lineno}: import contracts by name at the top level of the file, as in `from pyproven import requires, ensures`")
         for s in self.tree.body:
             if isinstance(s, ast.ImportFrom) and s.module == "pyproven" and s.level == 0:
                 self.contracts |= {a.name for a in s.names if a.name in CONTRACTS | {"old"} and a.asname in (None, a.name)}
+
+    def dotted(self) -> list[str]:
+        """What is written as a part of something imported, such as `prices.total`."""
+        found = {d: None for n in ast.walk(self.tree) if isinstance(n, ast.Attribute) and (d := dotted(n))}
+        return [d for d in found if (first := d.split(".")[0]) in self.imports or first in self.whole]
 
     def prepare(self) -> None:
         self.changes = list(changes(self))
@@ -305,6 +325,8 @@ class Module:
                 return {"int": INT, "bool": BOOL, "str": STR, "float": FLOAT}[name]
             case ast.Name(id=name) if name in self.records:
                 return self.records[name]
+            case ast.Attribute() if (name := dotted(node)) in self.records:
+                return self.records[name]
             case ast.BinOp(op=ast.BitOr()):
                 sides = [self.type(x, at) for x in (node.left, node.right)]
                 rest = [t for t in sides if t != NONE]
@@ -325,7 +347,8 @@ class Module:
                 ts = tuple(self.type(p, at) for p in parts)
                 if NONE not in ts:
                     return Type("tuple", ts)
-        raise Unsupported(at, f"this type is not supported: {ast.unparse(node)}")
+        why = self.unknown.get(dotted(node) or "") if isinstance(node, ast.Attribute) else None
+        raise Unsupported(at, f"this type is not supported: {ast.unparse(node)}" + (f" ({why})" if why else ""))
 
     def read(self, f: ast.FunctionDef) -> Function:
         if f.name in self.inside:
