@@ -325,11 +325,66 @@ class Run(Expressions):
                 v = self.fit(v, ret, s.value or s, st)
             finally:
                 self.returning = before
+        self.give(v, s, st, list(self.returned), list(self.packed))
+
+    def give(self, v: Value, s: ast.Return, st: State, returned: list[int], packed: list[tuple[int, z3.ExprRef]]) -> None:
+        """Leave the function, by way of the `finally` around this if there is one."""
+        if self.finally_first(lambda x: self.give(v, s, x, returned, packed), "", st, s):
+            return
+        if any(not st.heap[i].eq(x) for i, x in packed):
+            raise Unsupported(s, "a list, dict or set in what this returns is changed before the function ends; return a copy")
+        self.returned = returned
         self.leave(v, s, st)
 
+    def finally_first(self, then: Callable[[State], None], error: str, st: State, at: ast.AST) -> bool:
+        """Whether a `finally` is run before this. It then goes on with `then`."""
+        frame = next((f for f in reversed(self.frames) if f.final), None)
+        if frame:
+            self.hold(frame, then, error, st, at)
+        return frame is not None
+
+    def hold(self, frame: Frame, then: int | Callable[[State], None], error: str, st: State, at: ast.AST) -> None:
+        self.catches += 1
+        # This also ends the handlers it comes from, and with them the names they gave to their errors.
+        for _, name in self.handling[frame.depth :]:
+            if name:
+                st.env.pop(name, None)
+                st.errors -= {name}
+        # Leave out what cannot happen, which is most of it.
+        if self.solver(st, 1000).check() != z3.unsat:
+            frame.found.append((then, error, st))
+        if len(frame.found) > MAX_PATHS:
+            raise Unsupported(at, "too many ways out of this `try`; split it into smaller functions")
+
     def attempted(self, s: ast.Try, st: State) -> list[tuple[str, State]]:
-        if s.finalbody:
-            raise Unsupported(s, "`finally` is not supported yet")
+        if not s.finalbody:
+            return self.handled(s, st)
+        for x in s.finalbody:
+            for n in ast.walk(x):
+                if isinstance(n, ast.Return) or (isinstance(n, ast.Raise) and n.exc is None):
+                    raise Unsupported(n, f"`{'return' if isinstance(n, ast.Return) else 'raise'}` in `finally` can hide an error, so it is not supported there")
+        frame = Frame([], len(self.handling), final=True)
+        self.frames.append(frame)
+        try:
+            ends = self.handled(s, st)
+        finally:
+            self.frames.pop()
+        out: list[tuple[str, State]] = []
+        for kind, x in ends:
+            out += [(kind, y) for y in self.finish(s, x)]
+        for then, _, x in frame.found:
+            assert not isinstance(then, int)
+            for y in self.finish(s, x):
+                then(y)
+        return out
+
+    def finish(self, s: ast.Try, st: State) -> list[State]:
+        ends = self.block(s.finalbody, st)
+        if any(kind != "next" for kind, _ in ends):
+            raise Unsupported(s, "`break` and `continue` in `finally` can hide an error, so they are not supported there")
+        return [x for _, x in ends]
+
+    def handled(self, s: ast.Try, st: State) -> list[tuple[str, State]]:
         handlers = []
         for h in s.handlers:
             names = h.type.elts if isinstance(h.type, ast.Tuple) else [h.type]
@@ -349,6 +404,7 @@ class Run(Expressions):
         for kind, x in ends:
             out += self.block(s.orelse, x) if kind == "next" else [(kind, x)]
         for i, error, x in frame.found:
+            assert isinstance(i, int)
             name = s.handlers[i].name
             self.handling.append((error, name))
             if name:
@@ -370,20 +426,16 @@ class Run(Expressions):
         return any(issubclass(getattr(builtins, error), getattr(builtins, n)) for frame in self.frames for names in frame.handlers for n in names)
 
     def caught(self, error: str, st: State, at: ast.AST) -> bool:
+        final: Frame | None = None
         for frame in reversed(self.frames):
+            if frame.final:
+                final = final or frame
             for i, names in enumerate(frame.handlers):
                 if any(issubclass(getattr(builtins, error), getattr(builtins, n)) for n in names):
-                    self.catches += 1
-                    # An error also ends the handlers it comes from, and with them the names they gave to theirs.
-                    for _, name in self.handling[frame.depth :]:
-                        if name:
-                            st.env.pop(name, None)
-                            st.errors -= {name}
-                    # Leave out what cannot happen, which is most of it.
-                    if self.solver(st, 1000).check() != z3.unsat:
-                        frame.found.append((i, error, st))
-                    if len(frame.found) > MAX_PATHS:
-                        raise Unsupported(at, "too many errors to handle here; split it into smaller functions")
+                    if final:
+                        self.hold(final, lambda x: self.caught(error, x, at) and None, error, st, at)
+                    else:
+                        self.hold(frame, i, error, st, at)
                     return True
         return False
 
@@ -424,8 +476,13 @@ class Run(Expressions):
         whens = [when for n, when in self.throws if n == error]
         if not whens:
             raise Unsupported(s, f"say when this happens, at the top of the function: raises({error}, ...)")
-        self.ended(st, None, error)
         self.prove("raises", f"{error} is only raised when it should be", s, z3.And(z3.Or(*whens), *[z3.Not(when) for n, when in self.throws if n != error]), st)
+        self.escape(error, st, s)
+
+    def escape(self, error: str, st: State, at: ast.AST) -> None:
+        """An error leaves the function."""
+        if not self.finally_first(lambda x: self.escape(error, x, at), error, st, at):
+            self.ended(st, None, error)
 
     def assign(self, target: ast.expr, value: ast.expr, st: State) -> None:
         if isinstance(target, ast.Name):
@@ -731,7 +788,12 @@ class Run(Expressions):
                     elif mine:
                         # The error passes through, which must be when this function says that it raises it.
                         end.abstract |= bool(g.modifies)
-                        self.ended(end, None, error)
+                        if any(frame.final for frame in self.frames):
+                            for n in g.modifies:
+                                v = args[n]
+                                assert isinstance(v, Ref)
+                                self.write(v, self.fresh(n, v.t, end), e, end)
+                        self.escape(error, end, e)
                         allowed = z3.And(z3.Or(*mine), *[z3.Not(w) for n, w in self.throws if n != error])
                         self.prove("raises", f"{name} only raises {error} when this function should: {ast.unparse(x)}", e, z3.Implies(when, allowed), st)
                         st.facts.append(z3.Not(when))

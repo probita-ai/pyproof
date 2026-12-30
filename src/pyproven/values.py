@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ast
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
@@ -58,14 +58,15 @@ class State:
 
 @dataclass
 class Frame:
-    """A `try` whose body is being run."""
+    """A `try` whose body is being run. One with `finally` has another one around it for that."""
 
     # The errors that each handler takes.
     handlers: list[list[str]]
     # How many errors were being handled when it began.
     depth: int
-    # The handler, the error, and how things were when it was raised.
-    found: list[tuple[int, str, State]] = field(default_factory=list)
+    # The handler, the error, and how things were when it was raised. For `finally`, what happens after it instead of the handler.
+    found: list[tuple[int | Callable[[State], None], str, State]] = field(default_factory=list)
+    final: bool = False
 
 
 class NeedsTracking(Exception):

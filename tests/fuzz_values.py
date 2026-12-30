@@ -160,6 +160,9 @@ class Writer:
                 out.append(inner + r.choice(["raise", f"raise ValueError({'e' if name else 'n'})"]))
         if r.random() < 0.3:
             out += [f"{pad}else:", *self.block(inner, depth - 1, loop)]
+        if r.random() < 0.35:
+            # What may leave the body is seen here first.
+            out += [f"{pad}finally:", *[x for x in self.block(inner, 0) if "return" not in x], inner + r.choice(["n += 1", "xs.append(7)", "xs.clear()", "v0 = 8" if "v0" in self.names else "n = 0"])]
         return out
 
     def block(self, pad: str, depth: int, loop: bool = False) -> list[str]:
