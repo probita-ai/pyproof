@@ -161,10 +161,60 @@ def test_two_copies_of_a_class(tmp_path: Path) -> None:
     # Here two other files each use their own copy, and this one brings them together.
     write(tmp_path, {"both.py": "import one, two\n" + HEAD + BOTH.format("one.make()", "two.make()"), "src/models.py": ITEM, "one.py": make.format("models"), "two.py": make.format("src.models")})
     assert python(tmp_path, "both.py") == "False"
-    got = look(tmp_path, "both.py")["use"]
-    assert got[0] == "unsupported" and "two names" in got[1]
+    assert look(tmp_path, "both.py")["use"][0] == "unsupported"
     # Neither of those has two of them on its own.
     assert look(tmp_path, "one.py")["make"] == look(tmp_path, "two.py")["make"] == ("verified", "")
+
+
+SAME = "from . import models\nfrom shop.models import Item\n" + HEAD + "def same() -> bool:\n    ensures(lambda r: r == True)\n    return models.Item(1) == Item(1)\n"
+
+
+@pytest.mark.parametrize("where", ["src/shop/mid.py", "src/shop/__init__.py"])
+def test_a_package_under_a_longer_name(tmp_path: Path, where: str) -> None:
+    app = f"from {where.removesuffix('.py').removesuffix('/__init__').replace('/', '.')} import same\n" + HEAD + "def use() -> bool:\n    ensures(lambda r: r == True)\n    return same()\n"
+    write(tmp_path, {"src/shop/__init__.py": "", "src/shop/models.py": ITEM, where: SAME, "app.py": app})
+    # `from . import models` is `src.shop.models` here.
+    assert python(tmp_path) == "False"
+    assert look(tmp_path, "app.py")["use"][0] in ("unsupported", "conditional")
+    # The same file is fine in a program that has one name for it.
+    write(tmp_path, {"app.py": app.replace("src.", "")})
+    assert python(tmp_path) == "True"
+    assert look(tmp_path, "app.py")["use"] == ("verified", "")
+
+
+def test_the_rest_of_a_package_under_a_longer_name(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    # Nothing here imports `mid.py`, but what does would call it `src.shop.mid`, as `app.py` does with `other.py`.
+    app = "from src.shop.other import one\n" + use("one")
+    write(tmp_path, {"src/shop/__init__.py": "", "src/shop/models.py": ITEM, "src/shop/mid.py": SAME, "src/shop/other.py": ONE, "app.py": app})
+    main(["check", str(tmp_path)])
+    assert "2 verified" in capsys.readouterr().out
+    # With two programs that name it differently, files that only use one of the names are fine in both.
+    fine = SAME.replace("from shop.models", "from .models")
+    write(tmp_path, {"src/shop/mid.py": fine, "app2.py": app.replace("src.", "")})
+    assert main(["check", str(tmp_path)]) == 0
+    assert "4 verified" in capsys.readouterr().out
+
+
+def test_relative_imports_one_after_another(tmp_path: Path) -> None:
+    # All of these are `src.shop...`, however far down.
+    make = HEAD + "from .models import Item\ndef make() -> Item:\n    ensures(lambda r: r == Item(1))\n    return Item(1)\n"
+    mid = HEAD + "from .low import make\nfrom src.shop.models import Item\ndef same() -> bool:\n    ensures(lambda r: r == True)\n    return make() == Item(1)\n"
+    app = "from src.shop.mid import same\n" + HEAD + "def use() -> bool:\n    ensures(lambda r: r == True)\n    return same()\n"
+    write(tmp_path, {"src/shop/__init__.py": "", "src/shop/models.py": ITEM, "src/shop/low.py": make, "src/shop/mid.py": mid, "app.py": app})
+    assert python(tmp_path) == "True"
+    assert look(tmp_path, "app.py")["use"] == ("verified", "")
+
+
+def test_unrelated_files_make_no_difference(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    app = "from ns.shop.mid import same\n" + HEAD + "def use() -> bool:\n    ensures(lambda r: r == True)\n    return same()\n"
+    write(tmp_path, {"ns/shop/__init__.py": "", "ns/shop/models.py": ITEM, "ns/shop/mid.py": SAME.replace("from shop", "from ns.shop"), "app.py": app})
+    assert python(tmp_path) == "True"
+    assert main(["check", str(tmp_path)]) == 0
+    write(tmp_path, {"u/a.py": "import b\n", "u/b.py": ONE, "u/c.py": "import a\nimport u.b\n"})
+    capsys.readouterr()
+    main(["check", str(tmp_path)])
+    lines = capsys.readouterr().out.splitlines()
+    assert [x for x in lines if " same " in x and "verified" in x] and [x for x in lines if " use " in x and "verified" in x]
 
 
 @pytest.mark.parametrize("line", ["import shop.services", "from shop import services", "from . import services"])

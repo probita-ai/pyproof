@@ -168,6 +168,7 @@ Functions with contracts and frozen dataclasses can be imported by name, also wi
 - Running out of memory or stack is not covered, also where `except Exception` or `except RuntimeError` would handle it
 - Code that replaces a function or a builtin while the program runs is not always seen. The plain ways of doing so are refused, in the file itself and in the files of the project that run when it is imported. Any other file that does so is not noticed. Setting a plain variable of another file, as in `config.DEBUG = True`, is fine. Changes through a function parameter or a mocking library are not seen
 - An installed package, or a file in a folder that the program adds to `sys.path`, is not seen. If it has the same name as a file of the project, Python may use that one instead
+- Which name a file of a package is imported by, as `shop.models` or as `src.shop.models`, is taken from the files that are checked together. Check the whole project at once
 - A list must not be changed by another thread during a call
 
 ## Work on it
