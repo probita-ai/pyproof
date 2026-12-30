@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .audit import audited
 from .diff import at_revision, changes
+from .examples import write
 from .module import Module
 from .project import Files, Project
 from .verify import Failure, Report, prove
@@ -189,6 +190,7 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--timeout", type=int, default=10_000, metavar="MS", help="time for each goal (default 10000)")
     c.add_argument("--json", action="store_true", help="print a JSON report")
     c.add_argument("--github", action="store_true", help="also print annotations for GitHub")
+    c.add_argument("--tests", type=Path, metavar="FILE", help="write each counterexample to this file as a test that fails")
     d = commands.add_parser("diff", help="fail if a contract is weaker than at a git revision")
     d.add_argument("paths", nargs="+", type=Path)
     d.add_argument("--base", required=True, metavar="REF", help="the revision to compare with, such as main")
@@ -203,13 +205,22 @@ def main(argv: list[str] | None = None) -> int:
     if args.command != "check":
         return run_diff(args) if args.command == "diff" else run_audit(args)
 
-    found = []
-    modules, bad = read(python_files(args.paths))
+    found, shown_by = [], []
+    # The tests that were written the last time are not a part of the program.
+    modules, bad = read([p for p in python_files(args.paths) if not args.tests or p.resolve() != args.tests.resolve()])
     for path, m in modules:
         try:
-            found += [(path, r) for r in prove(m, args.timeout)]
+            reports = prove(m, args.timeout)
+            found += [(path, r) for r in reports]
+            shown_by.append((m, reports))
         except PROBLEMS as e:
             bad.append((path, problem(e)))
+    wrote = None
+    if args.tests:
+        try:
+            wrote = write(args.tests, shown_by)
+        except PROBLEMS as e:
+            bad.append((args.tests, problem(e)))
     errors = [f"{path}: {e}" for path, e in bad]
     if not found and not errors:
         errors.append("no functions with contracts found")
@@ -229,4 +240,6 @@ def main(argv: list[str] | None = None) -> int:
     counts = {s: sum(r.status == s for _, r in found) for s in MARKS}
     summary = ", ".join(f"{n} {s}" for s, n in counts.items() if n or s == "verified")
     say(f"\n{'PASS' if ok else 'FAIL'}  {summary}  (z3-solver {solver})")
+    if wrote is not None:
+        say(f"{wrote} tests written to {shown(args.tests)}" if wrote else "no counterexample to write a test for")
     return 0 if ok else 1
