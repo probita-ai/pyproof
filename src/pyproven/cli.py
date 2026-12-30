@@ -9,6 +9,7 @@ from dataclasses import asdict
 from importlib.metadata import version
 from pathlib import Path
 
+from .ahead import Memory, processors, prove_ahead
 from .audit import audited
 from .diff import at_revision, changes
 from .examples import write
@@ -112,6 +113,16 @@ def read(paths: list[Path], files: Files | None = None) -> tuple[list[tuple[Path
     return found, errors
 
 
+def prove_first(modules: list[Module], args: argparse.Namespace) -> None:
+    memory = None if args.no_cache else Memory()
+    for project in dict.fromkeys(m.project for m in modules):
+        try:
+            prove_ahead([m for m in modules if m.project is project], args.timeout, args.jobs or processors(), memory)
+        except RecursionError:
+            # `prove` says which one it is.
+            pass
+
+
 def run_diff(args: argparse.Namespace) -> int:
     errors, rows = [], []
     try:
@@ -128,6 +139,7 @@ def run_diff(args: argparse.Namespace) -> int:
     found, bad = read(sorted(f for f in before if f.exists()), files)
     errors += [x for x in bad if x[0] in old]
     new = dict(found)
+    prove_first([*old.values(), *new.values()], args)
     for file, m in sorted(old.items()):
         if file.exists() and file not in new:
             continue
@@ -159,6 +171,7 @@ def run_diff(args: argparse.Namespace) -> int:
 def run_audit(args: argparse.Namespace) -> int:
     results = []
     modules, errors = read(python_files(args.paths))
+    prove_first([m for _, m in modules], args)
     for path, m in modules:
         try:
             results += [(path, a) for a in audited(m, args.timeout)]
@@ -197,6 +210,9 @@ def main(argv: list[str] | None = None) -> int:
     d.add_argument("--github", action="store_true", help="also print annotations for GitHub")
     a = commands.add_parser("audit", help="find contracts too weak to notice a changed body")
     a.add_argument("paths", nargs="+", type=Path)
+    for x in (c, d, a):
+        x.add_argument("--jobs", type=int, default=0, metavar="N", help="how many processes to use (default: as many as there are processors, less one, and 8 at most)")
+        x.add_argument("--no-cache", action="store_true", help="prove everything again, also what was proved before")
     for x in (d, a):
         x.add_argument("--timeout", type=int, default=10_000, metavar="MS", help="time for each goal (default 10000)")
         x.add_argument("--json", action="store_true", help="print a JSON report")
@@ -208,6 +224,7 @@ def main(argv: list[str] | None = None) -> int:
     found, shown_by = [], []
     # The tests that were written the last time are not a part of the program.
     modules, bad = read([p for p in python_files(args.paths) if not args.tests or p.resolve() != args.tests.resolve()])
+    prove_first([m for _, m in modules], args)
     for path, m in modules:
         try:
             reports = prove(m, args.timeout)

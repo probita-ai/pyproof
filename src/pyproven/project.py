@@ -18,6 +18,7 @@ from .outward import ANY, ANY_NAMES, SYS, Thing, settle
 from .types import Type
 
 if TYPE_CHECKING:
+    from .ahead import Done
     from .verify import Run
 
 TOP = {"pyproject.toml", "setup.py", "setup.cfg"}
@@ -69,7 +70,7 @@ class Project:
         self.altering: list[Module] = []
         # Filled in by the verifier.
         self.makes_new: dict[Function, bool] = {}
-        self.runs: dict[Function, Run] = {}
+        self.runs: dict[Function, Run | Done] = {}
         # Which file imports from which, and the folder that the import started from if it was not a relative one.
         self.edges: list[tuple[Module, Module, Path | None]] = []
         # Filled in for all files at once.
