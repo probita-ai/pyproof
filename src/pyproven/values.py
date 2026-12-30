@@ -119,6 +119,10 @@ class Values:
         self.returned: list[int] = []
         # The same, with what was in them when they were put into the result.
         self.packed: list[tuple[int, z3.ExprRef]] = []
+        # How many lists inside others the current statement has looked at and may still be holding.
+        self.views = 0
+        # What the loops around this go through.
+        self.going: list[int] = []
         # Whether every result is a list, dict or set that nothing else has.
         self.new = True
         self.result: tuple[Type, z3.ExprRef] | None = None
@@ -161,6 +165,8 @@ class Values:
                 self.packed.append((v.id, self.look(v, st)))
             else:
                 self.new = False
+                # It is not known which of them this is a part of.
+                self.packed += st.heap.items()
         if changeable(v.t) and shared and self.tracking and not self.pure and not self.returning:
             raise Unsupported(at, f"this could still be changed from outside; put a copy in, such as list(...): {ast.unparse(at)}")
         return V(v.t, self.look(v, st), changeable(v.t) and shared)

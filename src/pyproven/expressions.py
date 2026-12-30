@@ -33,6 +33,8 @@ class Span:
     get: Callable[[z3.ArithRef], V] | None = None
     # The list it goes through, which must stay as it is.
     source: int | None = None
+    # Whether its items may be inside something else as well, and it is not known what.
+    loose: bool = False
     # With `for k, v in d.items()`, the second variable.
     also: str | None = None
     get_also: Callable[[z3.ArithRef], V] | None = None
@@ -207,6 +209,80 @@ class Expressions(Values):
         return z3.If(v < 0, at_least(v + n, z3.IntVal(0)), z3.If(v > n, n, v))
 
     def subscript(self, e: ast.Subscript, st: State) -> Value:
+        before = self.views
+        v = self.taken(e, st)
+        # A number that was taken out of an inner list does not change with it.
+        self.views = self.views + 1 if changeable(v.t) else before
+        return v
+
+    def path(self, x: ast.expr, st: State) -> tuple[Ref, list[tuple[Type, z3.ExprRef]], Type] | None:
+        """For `grid[i]`: the list that has a name, the places to go through from there, and what is at the end."""
+        if not isinstance(x, ast.Subscript) or isinstance(x.slice, ast.Slice):
+            v = self.ev(x, st) if isinstance(x, ast.Name) else None
+            return (v, [], v.t) if isinstance(v, Ref) else None
+        found = self.path(x.value, st)
+        if not found or found[2].kind not in ("list", "dict"):
+            return None
+        root, steps, t = found
+        k = self.plain(x.slice, INT if t.kind == "list" else t.args[0], st)
+        now = self.inside(self.look(root, st), steps)
+        if t.kind == "list":
+            k = self.place(x, k, t, size(t, now), st)
+        else:
+            self.prove("key", f"{ast.unparse(x.slice)} is in {ast.unparse(x.value)}", x, part(t, now, 0)[k], st)
+        return root, [*steps, (t, k)], t.args[-1]
+
+    def inside(self, e: z3.ExprRef, steps: list[tuple[Type, z3.ExprRef]]) -> z3.ExprRef:
+        for t, k in steps:
+            e = part(t, e, 0 if t.kind == "list" else 1)[k]
+        return e
+
+    def rebuilt(self, e: z3.ExprRef, steps: list[tuple[Type, z3.ExprRef]], new: z3.ExprRef) -> z3.ExprRef:
+        """The outer list with another one in this place."""
+        if not steps:
+            return new
+        (t, k), *rest = steps
+        items = part(t, e, 0 if t.kind == "list" else 1)
+        items = z3.Store(items, k, self.rebuilt(items[k], rest, new))
+        return make(t, items, size(t, e)) if t.kind == "list" else make(t, part(t, e, 0), items, size(t, e))
+
+    @contextmanager
+    def within(self, x: ast.expr, at: ast.AST, st: State) -> Iterator[Ref]:
+        """An inner list, dict or set such as `grid[i]`, to be changed as if it had a name of its own.
+
+        Where lists can change, nothing puts one into two places, so no other name sees this.
+        """
+        self.code(at, "change anything")
+        found = self.path(x, st)
+        if not found or found[2].kind not in ("list", "dict", "set"):
+            raise Unsupported(at, f"this cannot be changed here: {ast.unparse(at)}")
+        root, steps, t = found
+        self.held(root, at)
+        before = self.look(root, st)
+        was = self.inside(before, steps)
+        inner = self.keep(t, was, st)
+        yield inner
+        new = st.heap.pop(inner.id)
+        if not self.look(root, st).eq(before):
+            raise Unsupported(at, f"the values used here change `{ast.unparse(x)}` as well; work them out first")
+        if not new.eq(was):
+            self.write(root, self.rebuilt(before, steps, new), at, st)
+
+    def held(self, root: Ref, at: ast.AST) -> None:
+        """What is inside this is about to change, so nothing may still be holding a part of it as it was."""
+        if self.views:
+            raise Unsupported(at, f"this changes a list, dict or set that this statement may also use as it was; do it in a statement of its own: {ast.unparse(at)}")
+        if root.id in self.going or -1 in self.going:
+            raise Unsupported(at, "this changes the list, dict or set that the loop goes through")
+
+    def root(self, x: ast.expr, st: State) -> int | None:
+        """Which list with a name this is a part of."""
+        while isinstance(x, ast.Subscript) and not isinstance(x.slice, ast.Slice):
+            x = x.value
+        v = st.env.get(x.id) if isinstance(x, ast.Name) else None
+        return v.id if isinstance(v, Ref) else None
+
+    def taken(self, e: ast.Subscript, st: State) -> Value:
         v = self.ev(e.value, st)
         if v.t.kind == "optional":
             v = self.fit(v, v.t.args[0], e.value, st)
@@ -380,7 +456,8 @@ class Expressions(Values):
         t = order.t
         key = lambda i: part(t, order.e, 0)[i]  # noqa: E731
         value = lambda i: V(v.t.args[1], part(v.t, now, 1)[key(i)], changeable(v.t.args[1]))  # noqa: E731
-        s = Span(z3.IntVal(0), size(t, order.e), None, ids[0], value if what == "values" else lambda i: V(t.args[0], key(i)), v.id if isinstance(v, Ref) else None)
+        s = Span(z3.IntVal(0), size(t, order.e), None, ids[0], value if what == "values" else lambda i: V(t.args[0], key(i)), self.root(x, st))
+        s.loose = s.source is None and changeable(v.t.args[1])
         if what == "items":
             s.also, s.get_also = ids[1], value
         return s
@@ -407,11 +484,14 @@ class Expressions(Values):
         v = self.ev(x, st)
         if v.t.kind in ("dict", "set"):
             order = self.ordered(v, x, st)
-            return Span(z3.IntVal(0), size(order.t, order.e), None, name, lambda i: self.item(order.t, order.e, i), v.id if isinstance(v, Ref) else None)
+            return Span(z3.IntVal(0), size(order.t, order.e), None, name, lambda i: self.item(order.t, order.e, i), self.root(x, st))
         if v.t != STR and v.t.kind != "list":
             raise Unsupported(x, f"going through a {v.t} is not supported here")
         now = self.look(v, st)
-        return Span(z3.IntVal(0), size(v.t, now), None, name, lambda i: self.item(v.t, now, i), v.id if isinstance(v, Ref) else None)
+        s = Span(z3.IntVal(0), size(v.t, now), None, name, lambda i: self.item(v.t, now, i), self.root(x, st))
+        # The items of `grid[1:]` are lists that `grid` has too.
+        s.loose = s.source is None and v.t != STR and changeable(v.t.args[0]) and isinstance(v, V) and v.inner
+        return s
 
     def quantified(self, every: bool, x: ast.expr, st: State) -> z3.BoolRef:
         if not isinstance(x, ast.GeneratorExp):
@@ -706,6 +786,11 @@ class Expressions(Values):
     def method(self, e: ast.Call, f: ast.Attribute, st: State) -> Value:
         if e.keywords or any(isinstance(a, ast.Starred) for a in e.args):
             raise Unsupported(e, f"this call is not supported: {ast.unparse(e)}")
+        if isinstance(f.value, ast.Subscript) and f.attr in {n for _, n in CHANGES}:
+            with self.within(f.value, e, st) as inner:
+                if (inner.t.kind, f.attr) not in CHANGES:
+                    raise Unsupported(e, f"`.{f.attr}` is not supported on {inner.t}: {ast.unparse(e)}")
+                return self.changing(e, inner, f.attr, e.args, st)
         v = self.ev(f.value, st)
         if v.t.kind == "optional":
             v = self.fit(v, v.t.args[0], f.value, st)

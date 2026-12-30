@@ -52,6 +52,25 @@ def note(d: dict[str, int], k: str) -> None:
     d[k] = 7
 
 
+def poke(g: list[list[int]], n: int) -> int:
+    modifies(g)
+    requires(len(g) > 0)
+    ensures(lambda r: r == n and len(g) == len(old(g)) and len(g[0]) == len(old(g)[0]) + 1 and g[0][-1] == n)
+    ensures(lambda r: all(g[0][i] == old(g)[0][i] for i in range(len(g[0]) - 1)) and all(i == 0 or g[i] == old(g)[i] for i in range(len(g))))
+    g[0].append(n)
+    return n
+
+
+def both(xs: list[int], n: int) -> int:
+    ensures(lambda r: r == len(xs) * 10 + n)
+    return len(xs) * 10 + n
+
+
+def sum_of(xs: list[int]) -> int:
+    ensures(lambda r: r == len(xs))
+    return len(xs)
+
+
 def small(n: int) -> int:
     raises(ValueError, n > 5)
     ensures(lambda r: r == n)
@@ -75,8 +94,8 @@ def half(xs: list[int], n: int) -> int:
 
 
 """
-PARAMS = {"n": "int", "s": "str", "x": "float", "c": "bool", "xs": "list[int]", "ys": "list[int]", "ws": "list[str]", "d": "dict[str, int]", "z": "set[int]", "o": "int | None", "p": "P", "t": "tuple[int, str]"}
-CHANGED = ("xs", "ws", "d", "z")
+PARAMS = {"n": "int", "s": "str", "x": "float", "c": "bool", "xs": "list[int]", "ys": "list[int]", "ws": "list[str]", "d": "dict[str, int]", "z": "set[int]", "o": "int | None", "p": "P", "t": "tuple[int, str]", "g": "list[list[int]]", "m": "dict[str, list[int]]"}
+CHANGED = ("xs", "ws", "d", "z", "g", "m")
 
 
 # Not an Exception, so that no function handles it.
@@ -144,6 +163,16 @@ class Writer:
                 return r.choice([lambda: f"P({go('int')}, {go('str')})", lambda: f"P(n={go('int')})"])()
         return f"({go('int')}, {go('str')})"
 
+    def inner(self) -> str:
+        """Changes a list inside another one."""
+        r, one = self.r, self.make("int", 1)
+        row = r.choice(["g[0]", "g[-1]", "g[1]", f"g[{self.make('int', 0)}]", "m['a']", "m['b']", f"m[{self.make('str', 0)}]"])
+        return r.choice([
+            f"{row}.append({one})", f"{row}[{r.choice(['0', '-1', one])}] = {one}", f"{row}[0] += {one}", f"{row} += {self.make('list[int]', 1)}", f"n = {row}.pop()", f"n = len({row}) + {row}.pop()",
+            f"{row}.extend({r.choice(['g[0]', 'xs'])})", f"{row}.clear()", f"{r.choice(['g[0]', 'm[s]'])} = {self.make('list[int]', 1)}", f"g.append({r.choice(['[1]', 'list(xs)', 'xs', 'g[0]'])})", "g.pop()", "del m['a']",
+            f"n = push(g[0], {one})", f"n = poke(g, {one})", f"n = len(g[0]) + poke(g, {one})", f"n = both(g[0], {row}.pop())", f"n = g[0][0] + sum_of({row})", f"xs = {row}", f"xs = list({row})",
+        ])
+
     def attempt(self, pad: str, depth: int, loop: bool) -> list[str]:
         r = self.r
         inner = pad + "    "
@@ -173,13 +202,16 @@ class Writer:
             # Writing to a parameter that was not listed is refused, so mostly do not.
             own = [n for n in self.of("list[int]") if n != "ys"]
             xs = r.choice(own) if r.random() < 0.95 else xs
-            k = r.randrange(21)
+            k = r.randrange(24)
+            if k > 20:
+                out.append(pad + self.inner())
+                continue
             if k < 5:
                 t = r.choice([*PARAMS.values(), "list[int]", "list[int]"])
                 self.n += 1
                 known = self.of(t)
                 name = r.choice(known) if r.random() < 0.3 else f"v{self.n}"
-                value = r.choice(known) if t in ("list[int]", "dict[str, int]") and r.random() < 0.3 else self.make(t)
+                value = r.choice(known) if t in ("list[int]", "dict[str, int]") and r.random() < 0.3 else self.make(t) if t not in ("list[list[int]]", "dict[str, list[int]]") else r.choice(known)
                 new = name not in self.names
                 out.append(f"{pad}{name}{f': {t}' if new else ''} = {value}")
                 if depth == 2:
@@ -224,6 +256,7 @@ def value(rng: random.Random, t: str) -> Any:
     some = range(rng.randint(0, 3))
     return {
         "int": number, "str": word, "float": lambda: rng.choice([0.0, -0.0, 0.5, 1.1, -3.0, 1e308]), "bool": lambda: rng.random() < 0.5, "list[int]": lambda: [number() for _ in some], "list[str]": lambda: [word() for _ in some],
+        "list[list[int]]": lambda: [[number() for _ in range(rng.randint(0, 2))] for _ in range(rng.randint(0, 3))], "dict[str, list[int]]": lambda: {k: [number() for _ in range(rng.randint(0, 2))] for k in ("a", "b") if rng.random() < 0.7},
         "dict[str, int]": lambda: {word(): number() for _ in some}, "set[int]": lambda: {number() for _ in some}, "int | None": lambda: rng.choice([None, number()]), "P": lambda: P(number(), word()), "tuple[int, str]": lambda: (number(), word()),
     }[t]()
 
@@ -332,7 +365,7 @@ def main(argv: list[str] | None = None) -> int:
         head = f"def f({', '.join(f'{n}: {t}' for n, t in PARAMS.items())}) -> tuple[{', '.join(t for _, t in results)}]:\n"
         head += "".join(f"    requires({same(n, v)})\n" for n, v in inputs.items())
         text = "\n".join(line for line in body)
-        end = f"\n    return {', '.join(n if rng.random() < 0.5 or t in ('dict[str, int]', 'set[int]') else w.make(t, 1) for n, t in results)}\n"
+        end = f"\n    return {', '.join(n if rng.random() < 0.5 or t in ('dict[str, int]', 'set[int]', 'list[list[int]]', 'dict[str, list[int]]') else w.make(t, 1) for n, t in results)}\n"
         modifies = f"    modifies({', '.join(changed)})\n" if changed else ""
         source = HEAD + head + modifies + "PROMISE\n" + text + end
         failed: Exception | None = None

@@ -244,6 +244,7 @@ class Run(Expressions):
 
     def statement(self, s: ast.stmt, st: State) -> list[tuple[str, State]]:
         self.paths += 1
+        self.views = 0
         if self.paths > 50 * MAX_PATHS:
             raise Unsupported(s, "too many paths through this function; split it into smaller ones")
         match s:
@@ -261,14 +262,11 @@ class Run(Expressions):
                     self.assign(s.target, s.value, st)
             case ast.AugAssign():
                 self.change(s, st)
+            case ast.Delete(targets=[ast.Subscript(value=ast.Subscript()) as target]):
+                with self.within(target.value, s, st) as inner:
+                    self.leave_out(inner, target, s, st)
             case ast.Delete(targets=[ast.Subscript() as target]):
-                v = self.ev(target.value, st)
-                if not isinstance(v, Ref) or v.t.kind != "dict":
-                    raise Unsupported(s, "only a key of a dict can be deleted")
-                k = self.plain(target.slice, v.t.args[0], st)
-                now = self.look(v, st)
-                self.prove("key", f"{ast.unparse(target.slice)} is in {ast.unparse(target.value)}", s, part(v.t, now, 0)[k], st)
-                self.write(v, self.without_key(v.t, now, k), s, st)
+                self.leave_out(self.ev(target.value, st), target, s, st)
             case ast.Assert():
                 before, ends = dict(st.heap), len(self.exits) + self.catches
                 test = self.truth(s.test, st)
@@ -300,6 +298,14 @@ class Run(Expressions):
                 raise Unsupported(s, f"{type(s).__name__} is not supported yet: {ast.unparse(s).splitlines()[0]}")
         return [("next", st)]
 
+    def leave_out(self, v: Value, target: ast.Subscript, s: ast.AST, st: State) -> None:
+        if not isinstance(v, Ref) or v.t.kind != "dict":
+            raise Unsupported(s, "only a key of a dict can be deleted")
+        k = self.plain(target.slice, v.t.args[0], st)
+        now = self.look(v, st)
+        self.prove("key", f"{ast.unparse(target.slice)} is in {ast.unparse(target.value)}", s, part(v.t, now, 0)[k], st)
+        self.write(v, self.without_key(v.t, now, k), s, st)
+
     def give_back(self, s: ast.Return, st: State) -> None:
         ret, self.returned, self.packed = self.f.ret, [], []
         if s.value is None:
@@ -325,6 +331,8 @@ class Run(Expressions):
                 v = self.fit(v, ret, s.value or s, st)
             finally:
                 self.returning = before
+        if isinstance(v, V) and v.inner:
+            self.packed += st.heap.items()
         self.give(v, s, st, list(self.returned), list(self.packed))
 
     def give(self, v: Value, s: ast.Return, st: State, returned: list[int], packed: list[tuple[int, z3.ExprRef]]) -> None:
@@ -500,10 +508,16 @@ class Run(Expressions):
             for t, v in zip(target.elts, vs):
                 self.store(t, v, value, st)
         elif isinstance(target, ast.Subscript):
-            v = self.ev(value, st)
-            self.store(target, v, value, st)
+            self.store(target, self.ev(value, st, self.kind_at(target, st)), value, st)
         else:
             raise Unsupported(target, f"this cannot be given a value: {ast.unparse(target)}")
+
+    def kind_at(self, x: ast.expr, st: State) -> Type | None:
+        """The type of what is in a place such as `d[k]`, for an empty list that is put there."""
+        if isinstance(x, ast.Name):
+            return st.env[x.id].t if x.id in st.env else None
+        t = self.kind_at(x.value, st) if isinstance(x, ast.Subscript) else None
+        return t.args[-1] if t and t.kind in ("list", "dict") else None
 
     def bind(self, name: str, v: Value, at: ast.AST, st: State) -> None:
         if name in self.declared:
@@ -516,7 +530,15 @@ class Run(Expressions):
         if isinstance(target, ast.Name):
             return self.bind(target.id, v, at, st)
         assert isinstance(target, ast.Subscript)
-        c = self.ev(target.value, st)
+        # The value has been worked out, and is not a part of anything that can change.
+        self.views = 0
+        if isinstance(target.value, ast.Subscript):
+            with self.within(target.value, target, st) as inner:
+                self.put(inner, target, v, at, st)
+        else:
+            self.put(self.ev(target.value, st), target, v, at, st)
+
+    def put(self, c: Value, target: ast.Subscript, v: Value, at: ast.AST, st: State) -> None:
         if not isinstance(c, Ref) or c.t.kind not in ("list", "dict") or isinstance(target.slice, ast.Slice):
             raise Unsupported(target, f"this cannot be changed here: {ast.unparse(target)}")
         x = self.placed(self.fit(v, c.t.args[-1], at, st), at, st)
@@ -549,7 +571,12 @@ class Run(Expressions):
             read = ast.copy_location(ast.Subscript(s.target.value, s.target.slice, ast.Load()), s)
             v = self.ev(read, st)
             if changeable(v.t):
-                raise Unsupported(s, f"this is not supported: {ast.unparse(s)}")
+                if v.t.kind != "list" or not isinstance(s.op, ast.Add):
+                    raise Unsupported(s, f"this is not supported: {ast.unparse(s)}")
+                # `grid[i] += ys` changes the inner list itself.
+                self.views = 0
+                with self.within(s.target, s, st) as inner:
+                    return self.extend(inner, s.value, s, st)
             e = ast.copy_location(ast.BinOp(read, s.op, s.value), s)
             before = dict(st.heap)
             new = self.operate(e, v, self.ev(s.value, st, v.t), st)
@@ -671,7 +698,14 @@ class Run(Expressions):
             # The last number or, if there was none, what it was before.
             after.env[span.counter] = V(INT, z3.If(at > span.low, at - 1, self.look(st.env[span.counter], st)))
         ends = [after]
-        for kind, x in self.block(body, inside):
+        going = len(self.going)
+        if span and (span.source is not None or span.loose):
+            self.going.append(-1 if span.source is None else span.source)
+        try:
+            rounds = self.block(body, inside)
+        finally:
+            del self.going[going:]
+        for kind, x in rounds:
             if span and span.source is not None and not x.heap[span.source].eq(base[span.source]):
                 raise Unsupported(s, "this changes the list, dict or set that the loop goes through")
             if kind == "break":
@@ -720,6 +754,7 @@ class Run(Expressions):
 
     def apply(self, name: str, g: Function, e: ast.Call, st: State) -> Value:
         lending = self.lending is e
+        views = self.views
         a = g.node.args
         order = [p.arg for p in [*a.posonlyargs, *a.args, *a.kwonlyargs]]
         given = self.arguments(order, len(a.posonlyargs) + len(a.args), {p.arg for p in a.posonlyargs}, e, name)
@@ -750,6 +785,10 @@ class Run(Expressions):
             v = args[n]
             if not isinstance(v, Ref):
                 raise Unsupported(e, f"{name} changes {n}, so it needs a list, dict or set with a name")
+            if any(map(changeable, v.t.args)):
+                # It may change the lists inside this one as well.
+                self.views = views
+                self.held(v, e)
             if any(m != n and isinstance(w, Ref) and w.id == v.id for m, w in args.items()):
                 raise Unsupported(e, f"{name} changes {n}, so the same one cannot also be given as another argument")
             if any(m != n and isinstance(w, V) and w.inner and came_from.get(m, v.id) == v.id for m, w in args.items()):
