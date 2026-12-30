@@ -32,6 +32,11 @@ def grown(q: Q) -> Q:
     return Q(q.n, q.xs + [0])
 
 
+def first_size(g: list[list[int]], n: int) -> int:
+    ensures(lambda r: r == (len(g[0]) if len(g) > 0 else -1))
+    return len(g[0]) if g else -1
+
+
 def both_of(xs: list[int], n: int) -> int:
     ensures(lambda r: r == len(xs) * 10 + n)
     return len(xs) * 10 + n
@@ -110,6 +115,10 @@ class Writer:
         r, q = self.r, self.r.choice(self.objects)
         xs = r.choice(self.lists())
         change = f"{xs}.pop()" if r.random() < 0.4 else r.choice([f"{q}.add(1)", f"{xs}.pop()", f"push({xs}, n)", *([f"h[0].beside(h)", "h[-1].beside(h)"] if "h" in self.params else []), *(["kh[0].beside(kh)"] if "kh" in self.local else []), *(["reach(h, 3)", "h.pop().n"] if "h" in self.params else []), *(["len(g.pop())", "g[0].pop()"] if "g" in self.params else [])])
+        whole = r.choice([x for x in ("g", "kg") if x in self.params or x in self.local] or [""])
+        if whole and r.random() < 0.4:
+            copy = r.choice(["{0}.copy()", "list({0})", "{0}[0:]", "({0} + {0})", "{0}"]).format(whole)
+            return r.choice([f"n = first_size({copy}, {change})", f"n = 1 if {copy} == [[{change}]] else 0", f"n = len({copy}[{change} * 0])", f"{whole}[{change} * 0].append(1)"])
         look = r.choice([f"both_of({xs}, {change})", f"{q}.both({change})", f"len({xs}) + {change}", f"{q}.n + {change}", f"({xs} + [{change}])[0]", f"[{xs}, [{change}]][0][0]", f"(1 if {xs} == {q}.logged(n) else 0)"])
         return f"n = {look}"
 

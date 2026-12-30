@@ -103,6 +103,14 @@ class Expressions(Values):
 
     def ev(self, e: ast.expr, st: State, hint: Type | None = None) -> Value:
         """`hint` is the type that is wanted, which an empty list or a None needs."""
+        before = self.views
+        v = self.given(e, st, hint)
+        # What was looked at on the way is let go again, unless the value itself has something in it that can still change:
+        # it is taken as it is now, and Python would see the change. A name is looked up again when it is used.
+        self.views = before + (isinstance(v, V) and v.inner and changeable(v.t))
+        return v
+
+    def given(self, e: ast.expr, st: State, hint: Type | None) -> Value:
         if self.returning and not isinstance(e, (ast.Tuple, ast.List, ast.Set, ast.Dict, ast.IfExp, ast.ListComp)):
             # What is worked out on the way to a result is not itself the result, so the usual care is needed.
             self.returning, self.lending = False, e
@@ -161,18 +169,15 @@ class Expressions(Values):
             case ast.Attribute():
                 if name := self.elsewhere(e, st):
                     raise Unsupported(e, f"`{name}` cannot be used: {self.m.unknown.get(name, 'functions and classes can only be called')}")
-                before = self.views
                 v = self.ev(e.value, st)
                 if v.t.kind == "optional" and v.t.args[0].fields:
                     v = self.fit(v, v.t.args[0], e.value, st)
                 if e.attr not in v.t.fields:
                     raise Unsupported(e, f"{v.t} has no field `{e.attr}` that is known here")
                 i = v.t.fields.index(e.attr)
-                shared = changeable(v.t.args[i])
-                self.views = self.views + 1 if shared else before
-                return V(v.t.args[i], part(v.t, self.look(v, st), i), shared)
+                return V(v.t.args[i], part(v.t, self.look(v, st), i), changeable(v.t.args[i]))
             case ast.Subscript():
-                return self.subscript(e, st)
+                return self.taken(e, st)
             case ast.List() | ast.Set() | ast.Dict() | ast.Tuple():
                 return self.display(e, st, hint)
             case ast.ListComp():
@@ -225,13 +230,6 @@ class Expressions(Values):
             return otherwise
         return z3.If(v < 0, at_least(v + n, z3.IntVal(0)), z3.If(v > n, n, v))
 
-    def subscript(self, e: ast.Subscript, st: State) -> Value:
-        before = self.views
-        v = self.taken(e, st)
-        # A number that was taken out of an inner list does not change with it.
-        self.views = self.views + 1 if changeable(v.t) else before
-        return v
-
     def path(self, x: ast.expr, st: State) -> tuple[Ref, list[Step], Type] | None:
         """For `grid[i]` or `shop.stock`: what has a name, the places to go through from there, and what is at the end."""
         if isinstance(x, ast.Attribute):
@@ -248,7 +246,10 @@ class Expressions(Values):
         if not found or found[2].kind not in ("list", "dict"):
             return None
         root, steps, t = found
+        before = self.look(root, st)
         k = self.plain(x.slice, INT if t.kind == "list" else t.args[0], st)
+        if steps and not self.look(root, st).eq(before):
+            raise Unsupported(x, f"the place `{ast.unparse(x.slice)}` changes `{ast.unparse(x.value)}` as well; work it out first")
         now = self.inside(self.look(root, st), steps)
         if t.kind == "list":
             k = self.place(x, k, t, size(t, now), st)
@@ -759,9 +760,11 @@ class Expressions(Values):
                 raise Unsupported(e, "take the results of asyncio.gather apart, as in `a, b = await asyncio.gather(...)`, since they are not of one type")
             t = Type("list", (vs[0].t,))
             items = self.any_array(INT, vs[0].t)
+            inside = False
             for i, v in enumerate(vs):
-                items = z3.Store(items, i, self.placed(v, e, st).e)
-            return V(t, make(t, items, z3.IntVal(len(vs))))
+                w = self.placed(v, e, st)
+                items, inside = z3.Store(items, i, w.e), inside or w.inner
+            return V(t, make(t, items, z3.IntVal(len(vs))), inside)
         return self.waited(x, e, st)
 
     def waited(self, x: ast.expr, at: ast.AST, st: State) -> Value:

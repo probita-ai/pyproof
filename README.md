@@ -280,7 +280,7 @@ uv venv && uv pip install -e . pytest
 .venv/bin/pytest
 ```
 
-`tests/fuzz.py`, `tests/fuzz_values.py` and `tests/fuzz_classes.py` write random functions, run them, and report any proof that a real run contradicts. `tests/fuzz_modules.py` does the same with random files and imports, and with `--classes` for classes that files share.
+`tests/fuzz.py`, `tests/fuzz_values.py` and `tests/fuzz_classes.py` write random functions, run them, and report any proof that a real run contradicts. `tests/fuzz_modules.py` does the same with random files and imports, and with `--classes` for classes that files share. `tests/all_pairs.py` leaves nothing to chance: it tries every way to look at a list or object with every way to change it. All of it takes some minutes, and `--part 1/8` does a part.
 
 `python scripts/site.py` writes the documentation to `site/`. It is made from this file and from the library, and published on each push to `main`.
 

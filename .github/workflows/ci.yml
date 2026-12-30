@@ -18,6 +18,7 @@ jobs:
       - run: .venv/bin/python tests/fuzz_modules.py --count 300
       - run: .venv/bin/python tests/fuzz_modules.py --count 300 --classes
       - run: .venv/bin/python tests/fuzz_classes.py --seconds 60
+      - run: .venv/bin/python tests/all_pairs.py --part 1/12
       - run: .venv/bin/pyproven check examples
   # The action as others use it. The version is one that is on PyPI, so this also works before a release.
   # It checks a file without newer features, which that version would refuse.

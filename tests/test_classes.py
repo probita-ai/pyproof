@@ -381,3 +381,78 @@ def test_messages_name_what_is_wrong(tmp_path) -> None:  # type: ignore[no-untyp
     assert "`one`" in (r.message or "") and "default_factory=In" in (r.message or "")
     r = check(head + "def f(g: list[list[int]]) -> None:\n    modifies(g)\n    ensures(lambda: len(g) > 0)\n    h = list(g)\n    g.append([1])\n")[0]
     assert "[list(x) for x in " in (r.message or ""), r.message
+
+
+# Found in a third review.
+RELATIVES = PARTS + '''
+
+def second(rows: list[list[int]], n: int) -> int:
+    requires(len(rows) > 0)
+    ensures(lambda r: r == len(rows[0]))
+    return len(rows[0])
+
+
+def reset(grid: list[list[list[int]]]) -> int:
+    requires(len(grid) == 1)
+    modifies(grid)
+    ensures(lambda r: r == 0 and len(grid) == 1 and all(len(row) == 1 for row in grid) and all(all(len(c) == 0 for c in row) for row in grid))
+    grid[0] = [[]]
+    return 0
+
+
+def breaks(a: A, k: int) -> None:
+    modifies(a)
+    raises(ValueError, k > 0)
+    if k > 0:
+        a.v = 5
+        raise ValueError("no")
+
+
+def passes_on(a: A, k: int) -> None:
+    modifies(a)
+    raises(ValueError, k > 0)
+    v = a.v
+    breaks(a, k)
+    a.v = v
+
+
+async def twins() -> list[list[int]]:
+    ensures(lambda r: r == [[], []])
+    row: list[int] = []
+    return [row, row]
+
+
+async def nested() -> list[list[list[int]]]:
+    ensures(lambda r: r == [[[], []]])
+    return await asyncio.gather(twins())
+'''
+
+
+@pytest.mark.parametrize("body", [
+    "g = [[1]]\n    return g.copy() == [[g[0].pop()]]",
+    "g = [[1]]\n    return list(g) == [[g[0].pop()]]",
+    "g = [[1]]\n    return g[:] == [[g[0].pop()]]",
+    "g = [[1]]\n    return not ((g + g) == [[g[0].pop() * 0 + 1][:0], []])",
+    "g = [[0]]\n    return len((g + g)[g[0].pop()]) == 1",
+    "g = [[1]]\n    return second(g.copy(), g[0].pop()) == 1",
+    "g = [[1]]\n    return second(list(g), g[0].pop()) == 1",
+    "d = [{'a': 1}]\n    return d.copy() == [{'a': d[0].pop('a')}]",
+    "d = {1: [1]}\n    return dict(d) == {1: [d[1].pop()]}",
+    "a = [A(1)]\n    return list(a) == [A(a[0].bump([A(1)]))]",
+    "g: list[list[list[int]]] = [[[]]]\n    g[0][reset(g)].append(5)\n    return all(all(len(c) == 1 for c in row) for row in g)",
+    "g: list[list[list[int]]] = [[[]]]\n    g[0][reset(g)] = [5]\n    return all(all(len(c) == 1 for c in row) for row in g)",
+    "a = A(0)\n    try:\n        passes_on(a, 1)\n    except ValueError:\n        pass\n    return a.v == 0",
+])
+def test_things_held_while_they_change(body: str) -> None:
+    source = f"import asyncio\n{RELATIVES}\n\ndef f() -> bool:\n    ensures(lambda r: r)\n    {body}\n".replace("modifies, old, requires", "modifies, old, raises, requires")
+    space: dict[str, object] = {"__name__": "x"}
+    exec(source, space)
+    assert space["f"]() is False, body  # type: ignore[operator]
+    r = next(r for r in check(source, 5000) if r.name == "f")
+    assert r.status != "verified", source
+
+
+def test_gathered_lists_that_are_shared() -> None:
+    source = f"import asyncio\n{RELATIVES}\n\nasync def f() -> int:\n    ensures(lambda r: r == 0)\n    x = await nested()\n    x[0][0].append(1)\n    return len(x[0][1])\n".replace("modifies, old, requires", "modifies, old, raises, requires")
+    got = {r.name: r.status for r in check(source, 5000)}
+    assert got["nested"] == got["passes_on"] == got["reset"] == "verified" and got["f"] == "unsupported"

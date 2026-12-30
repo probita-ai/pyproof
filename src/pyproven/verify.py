@@ -880,11 +880,11 @@ class Run(Expressions):
                     elif mine:
                         # The error passes through, which must be when this function says that it raises it.
                         end.abstract |= bool(g.modifies)
-                        if any(frame.final for frame in self.frames):
-                            for n in g.modifies:
-                                v = args[n]
-                                assert isinstance(v, Ref)
-                                self.write(v, self.anything(n, v, original, end), e, end)
+                        # It may have changed them before it raised the error.
+                        for n in g.modifies:
+                            v = args[n]
+                            assert isinstance(v, Ref)
+                            self.write(v, self.anything(n, v, original, end), e, end)
                         self.escape(error, end, e)
                         allowed = z3.And(z3.Or(*mine), *[z3.Not(w) for n, w in self.throws if n != error])
                         self.prove("raises", f"{name} only raises {error} when this function should: {ast.unparse(x)}", e, z3.Implies(when, allowed), st)
