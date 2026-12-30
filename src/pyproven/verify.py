@@ -593,8 +593,7 @@ class Run(Expressions):
             return self.bind(s.target.id, self.operate(e, v, self.ev(s.value, st, v.t), st), s, st)
         if isinstance(s.target, ast.Attribute) or not isinstance(s.target.slice, ast.Slice):
             # The list and the place are worked out once, so neither may do anything else.
-            if any(isinstance(n, ast.Call) and not (isinstance(n.func, ast.Name) and n.func.id in ("len", "abs", "min", "max")) for n in ast.walk(s.target)):
-                raise Unsupported(s, f"work out the place first: {ast.unparse(s)}")
+            self.once(s.target, s)
             read = ast.copy_location(ast.Attribute(s.target.value, s.target.attr, ast.Load()) if isinstance(s.target, ast.Attribute) else ast.Subscript(s.target.value, s.target.slice, ast.Load()), s)
             v = self.ev(read, st)
             if changeable(v.t):
@@ -852,7 +851,7 @@ class Run(Expressions):
         env, old = st.env, st.old
         st.env, st.old = args, None
         try:
-            with self.reading(g):
+            with self.reading(g, e):
                 for x in g.requires:
                     with self.silently():
                         claim = self.contract(x, st)
@@ -1028,7 +1027,7 @@ class Run(Expressions):
         start = len(end.facts)
         self.pure += 1
         try:
-            with self.reading(k):
+            with self.reading(k, x):
                 for r in k.requires:
                     with self.silently():
                         claim = self.contract(r, end)

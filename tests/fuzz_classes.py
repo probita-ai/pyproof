@@ -57,6 +57,8 @@ class Writer:
         self.made = 0
         # Some have lists inside lists that no one else has, and copies of those.
         self.local = [x for x in ("kg", "kh") if r.random() < 0.4]
+        # Working out the place can do something as well.
+        self.objects += [f"h[{x} * 0]" for x in ("ys.pop()", "a.add(1)", "len(ys)")] if "h" in self.params and r.random() < 0.3 else []
         self.objects += ["kh[0]", "kh[-1]"] if "kh" in self.local else []
 
     def lists(self) -> list[str]:

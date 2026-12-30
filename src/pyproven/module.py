@@ -193,6 +193,8 @@ class Module:
         self.contracts: set[str] = set()
         self.records: dict[str, Type] = {}
         self.defaults: dict[str, dict[str, ast.expr]] = {}
+        # What is not supported in a dataclass that could not be read.
+        self.unread: dict[str, str] = {}
         # Each name imported at the top level: the file it comes from, or why that is not known, and its name there. That is
         # empty if it is the file itself.
         self.imports: dict[str, tuple[Module | str, str]] = {}
@@ -274,9 +276,10 @@ class Module:
                     self.project.methods.setdefault(owner, {})[s.name] = self.functions.get(name) or str(report.message)
             elif self.has_contract(s):
                 inside = [f for f in ast.walk(s) if isinstance(f, FUNCTIONS) and self.has_contract(f)]
+                why = f" ({s.name}: {self.unread[s.name]})" if isinstance(s, ast.ClassDef) and s.name in self.unread else ""
                 for f in inside or [s]:
                     self.misplaced.append(Report(getattr(f, "name", "<module>"), f.lineno))
-                    refuse(self.misplaced[-1], Unsupported(f, "only plain functions at the top level of a file, and plain methods of dataclasses that pyproven knows, can have contracts" if inside else "contracts belong inside a function"))
+                    refuse(self.misplaced[-1], Unsupported(f, "only plain functions at the top level of a file, and plain methods of dataclasses that pyproven knows, can have contracts" + why if inside else "contracts belong inside a function"))
 
     def has_contract(self, node: ast.AST) -> bool:
         # A file that uses pyproven at all may have taken one of the names from somewhere else, which is then refused.
@@ -323,10 +326,13 @@ class Module:
                 t = self.type(s.annotation, s)
                 if s.value:
                     defaults[s.target.id] = self.start(s.value, t)
-            except Unsupported:
+            except Unsupported as e:
+                self.unread[c.name] = f"its field `{s.target.id}` cannot be used: {e}"
                 return
             if (changeable(t) and frozen) or t == NONE:
+                self.unread[c.name] = f"its field `{s.target.id}` cannot be a {t}" + (" in a frozen class" if t != NONE else "")
                 return
+            self.unread.pop(c.name, None)
             fields[s.target.id] = t
         if fields:
             self.records[c.name] = Type("record" if frozen else "object", tuple(fields.values()), c.name, tuple(fields), str(self.path or ""))
@@ -344,7 +350,7 @@ class Module:
     def default(self, x: ast.expr, t: Type) -> None:
         number = x.operand if isinstance(x, ast.UnaryOp) and isinstance(x.op, ast.USub) else x
         if not isinstance(number, ast.Constant) or (x is not number and type(number.value) not in (int, float)) or type(number.value) not in (int, float, bool, str, type(None)):
-            raise Unsupported(x, "a default value must be a number, a string, True, False or None")
+            raise Unsupported(x, f"a default value must be a number, a string, True, False or None, or in a class field(default_factory=...) with list, dict or set: {ast.unparse(x)}")
         given = {int: INT, float: FLOAT, bool: BOOL, str: STR, type(None): NONE}[type(number.value)]
         if given != t and not (t.kind == "optional" and given in (NONE, t.args[0])):
             raise Unsupported(x, f"this default value is not a {t}: {ast.unparse(x)}")
@@ -392,7 +398,7 @@ class Module:
                 ts = tuple(self.type(p, at, names) for p in parts)
                 if NONE not in ts:
                     return Type("tuple", ts)
-        why = self.unknown.get(dotted(node) or "") if isinstance(node, ast.Attribute) else None
+        why = self.unknown.get(dotted(node) or "") if isinstance(node, ast.Attribute) else self.unread.get(node.id) if isinstance(node, ast.Name) else None
         raise Unsupported(at, f"this type is not supported: {ast.unparse(node)}" + (f" ({why})" if why else ""))
 
     def comes_from(self, name: str, *files: str) -> bool:

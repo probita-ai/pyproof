@@ -161,7 +161,7 @@ class Values:
         if isinstance(v, Ref) or not changeable(v.t):
             return V(v.t, v.e) if isinstance(v, V) else v
         if v.inner and self.tracking:
-            raise Unsupported(at, f"this also belongs to something else, where changes would go unseen; make a copy, such as list(...): {ast.unparse(at)}")
+            raise Unsupported(at, f"this also belongs to something else, where changes would go unseen; make a copy{self.copy_of(v, at)}: {ast.unparse(at)}")
         return self.keep(v.t, v.e, st, v.inner) if v.t.kind in CHANGING else v
 
     def placed(self, v: Value, at: ast.AST, st: State) -> V:
@@ -176,9 +176,17 @@ class Values:
                 # It is not known which of them this is a part of.
                 self.packed += st.heap.items()
         if changeable(v.t) and shared and self.tracking and not self.pure and not self.returning:
-            flat = v.t.kind in ("list", "dict", "set") and not any(map(changeable, v.t.args))
-            raise Unsupported(at, f"this could still be changed from outside; put a copy in{f', such as {v.t.kind}({ast.unparse(at)})' if flat else ''}: {ast.unparse(at)}")
+            raise Unsupported(at, f"this could still be changed from outside; put a copy in{self.copy_of(v, at)}: {ast.unparse(at)}")
         return V(v.t, self.look(v, st), changeable(v.t) and shared)
+
+    def copy_of(self, v: Value, at: ast.AST) -> str:
+        """How to copy this with everything in it, if that is short."""
+        t, x = v.t, ast.unparse(at)
+        if t.kind in ("list", "dict", "set") and not any(map(changeable, t.args)):
+            return f", such as {t.kind}({x})"
+        if t.kind == "list" and (inner := t.args[0]).kind in ("list", "dict", "set") and not any(map(changeable, inner.args)):
+            return f" with new {inner.kind}s in it, such as [{inner.kind}(x) for x in {x}]"
+        return ", also of what is in it"
 
     def lent(self, *vs: Value) -> bool:
         """Whether a copy of these holds lists that something else has too. A copy of a list with a name always does."""

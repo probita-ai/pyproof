@@ -58,12 +58,16 @@ class Expressions(Values):
             raise Unsupported(at, f"a contract, all(...) or any(...) cannot {what}")
 
     @contextmanager
-    def reading(self, g: Function) -> Iterator[None]:
+    def reading(self, g: Function, at: ast.AST) -> Iterator[None]:
         """Read a contract of another function, where names mean what they mean there."""
         before = self.m, self.local
         self.m, self.local = g.home, g.local
         try:
             yield
+        except Unsupported as e:
+            if g.home is not self.f.home and g.home.path:
+                raise Unsupported(at, f"{e} (in line {e.line} of {g.home.path.name})") from None
+            raise
         finally:
             self.m, self.local = before
 
@@ -295,6 +299,11 @@ class Expressions(Values):
 
     def field(self, steps: list[Step]) -> int | None:
         return k if steps and isinstance(k := steps[0][1], int) else None
+
+    def once(self, place: ast.expr, at: ast.AST) -> None:
+        """A place that is looked at twice here, though Python works it out once, must not do anything else."""
+        if any(isinstance(n, (ast.Call, ast.Await)) and not (isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in ("len", "abs", "min", "max")) for n in ast.walk(place)):
+            raise Unsupported(at, f"work out the place first: {ast.unparse(at)}")
 
     def held(self, root: Ref, at: ast.AST, field: int | None = None) -> None:
         """What is inside this is about to change, so nothing may still be holding a part of it as it was."""
@@ -910,6 +919,7 @@ class Expressions(Values):
             if isinstance(v, V) and v.inner and next(iter(g.params)) in g.modifies:
                 if g.raises:
                     raise Unsupported(e, f"{g.name} changes `{name}` and can raise an error, so `{name}` needs to be a variable or parameter here")
+                self.once(f.value, e)
                 # The object itself is not held any more, but what was looked at before it still is.
                 self.views = views
                 with self.within(f.value, e, st) as inner:

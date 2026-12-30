@@ -179,7 +179,7 @@ class Account:
 - A method is like any other function, with the object as its first parameter. Only methods with a contract can be called in checked functions
 - Fields that a method never changes stay as they are for its callers, so its contract doesn't have to say so. `diff` tells when a method starts to change one more
 - Fields can hold lists, dicts, sets and other objects, except in a frozen class. `field(default_factory=list)` works, also with `dict` and `set`
-- What is put into a field or a list must be new or a copy, such as `list(xs)`, if the function changes anything. Otherwise two places could hold the same list, and a change to one would go unseen
+- What is put into a field or a list must be new or a copy, such as `list(xs)`, or `[list(row) for row in grid]` for lists in a list, if the function changes anything. Otherwise two places could hold the same list, and a change to one would go unseen
 - `eq=False`, `order=True`, `__post_init__`, other methods with `__` around their name, properties and static methods are not supported, and neither is a class that is based on another one or has others based on it in the same file
 
 ## Any type, and functions as arguments

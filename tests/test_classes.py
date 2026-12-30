@@ -352,6 +352,10 @@ def two() -> tuple[list[list[int]], list[list[int]]]:
     "a = [A()]\n    return a[0].bump(a) == 0",
     "a = [A()]\n    return a[0].maybe(a) == 0",
     "a = {1: A()}\n    return a[1].among(a) == 0",
+    "g = [A(), A()]\n    xs = [0, 0, 0]\n    g[xs.pop()].bump([A()])\n    return len(xs) == 1",
+    "g = {0: A()}\n    xs = [0, 0, 0]\n    g[xs.pop()].put(1)\n    return len(xs) == 1",
+    "g = [[0], [0]]\n    xs = [0, 0, 0]\n    g[xs.pop()] += [1]\n    return len(xs) == 1",
+    "g = [A()]\n    k = A()\n    g[k.bump([A()])].bump([A()])\n    return k.v == 2",
     "g = [[0]]\n    try:\n        h = g[:]\n        return len(h[0]) == 1\n    finally:\n        g[0].append(1)\n    return len(g[0]) == 1",
 ])
 def test_two_names_for_a_part(body: str) -> None:
@@ -366,6 +370,14 @@ def test_two_names_for_a_part(body: str) -> None:
 
 
 def test_copies_that_are_fine() -> None:
-    for body in ("a = [A(), A(3)]\n    n = a[0].bump([A(7)])\n    return n == 7 and a[0].v == 1 and a[1].v == 3", "xs = [1]\n    ys = list(xs)\n    ys.append(2)\n    return len(xs) == 1", "g = [[0], [1]]\n    return len(g[1:]) == 1"):
+    for body in ("a = [A(), A(3)]\n    n = a[0].bump([A(7)])\n    return n == 7 and a[0].v == 1 and a[1].v == 3", "xs = [1]\n    ys = list(xs)\n    ys.append(2)\n    return len(xs) == 1", "g = [[0], [1]]\n    return len(g[1:]) == 1", "g = [[0], [1]]\n    h = [list(x) for x in g]\n    h[0].append(5)\n    return len(g[0]) == 1 and len(h[0]) == 2", "g = [[0], [0]]\n    xs = [0, 0]\n    g[xs.pop()].append(1)\n    return len(xs) == 1 and len(g[0]) == 2"):
         r = next(r for r in check(f"{PARTS}\n\ndef f() -> bool:\n    ensures(lambda r: r)\n    {body}\n", 5000) if r.name == "f")
         assert r.status == "verified", (body, r)
+
+
+def test_messages_name_what_is_wrong(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    head = "from dataclasses import dataclass, field\nfrom pyproven import ensures, modifies\n\n\n"
+    r = check(head + "@dataclass\nclass In:\n    n: int = 0\n\n\n@dataclass\nclass Out:\n    one: In = field(default_factory=In)\n\n    def get(self) -> int:\n        ensures(lambda r: r == self.one.n)\n        return self.one.n\n")[0]
+    assert "`one`" in (r.message or "") and "default_factory=In" in (r.message or "")
+    r = check(head + "def f(g: list[list[int]]) -> None:\n    modifies(g)\n    ensures(lambda: len(g) > 0)\n    h = list(g)\n    g.append([1])\n")[0]
+    assert "[list(x) for x in " in (r.message or ""), r.message
