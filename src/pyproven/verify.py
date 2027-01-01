@@ -12,14 +12,14 @@ from dataclasses import dataclass, replace
 from contextlib import contextmanager
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import z3
 
 from .expressions import Expressions, Span
 from .module import ERRORS, Failure, Function, Module, Report, Unsupported, argument, bound_names, contract_call, dotted, refuse
 from .project import Files, load
-from .types import BOOL, CHANGING, INT, KEYS, NONE, STR, Known, Type, changeable, has_float, has_var, learn, make, part, size, sort, swap, var_as_key
+from .types import BOOL, CHANGING, FLOAT, INT, KEYS, NONE, STR, Known, Type, changeable, choose, has_float, has_var, is_nothing, learn, make, part, payload, size, sort, swap, var_as_key
 from .values import NOTHING, Frame, Heap, NeedsTracking, Ref, State, V, Value
 
 if TYPE_CHECKING:
@@ -312,6 +312,10 @@ class Run(Expressions):
                 return self.loop(s, st)
             case ast.Try():
                 return self.attempted(s, st)
+            case ast.Match():
+                return self.matched(s, st)
+            case ast.With():
+                return self.entered(s, st)
             case ast.Break():
                 return [("break", st)]
             case ast.Continue():
@@ -451,6 +455,188 @@ class Run(Expressions):
                     y.errors -= {name}
             out += ends
         return out
+
+    # ---- match ----
+
+    def matched(self, s: ast.Match, st: State) -> list[tuple[str, State]]:
+        v = self.ev(s.subject, st)
+        if isinstance(v, V):
+            # A part that gets a name still belongs to the whole, which can have a name as well.
+            v = V(v.t, v.e, changeable(v.t))
+        return self.cases(s.cases, v, st)
+
+    def cases(self, cases: list[ast.match_case], v: Value, st: State) -> list[tuple[str, State]]:
+        if not cases:
+            return [("next", st)]
+        c, *left = cases
+        names: dict[str, tuple[Value, ast.AST]] = {}
+        fits = z3.simplify(self.fits(c.pattern, v, names, st))
+        if z3.is_false(fits):
+            return self.cases(left, v, st)
+        inside, missed = st.fork(fits), [] if z3.is_true(fits) else [st.fork(z3.Not(fits))]
+        # Python gives the names their values before it looks at the `if`, and leaves them when that is false.
+        for name, (x, at) in names.items():
+            self.bind(name, x, at, inside)
+        if c.guard:
+            before = dict(inside.heap)
+            test = self.truth(c.guard, inside)
+            if any(not inside.heap[i].eq(e) for i, e in before.items()):
+                raise Unsupported(c.guard, f"this changes something while the cases are being tried; do that before the match: {ast.unparse(c.guard)}")
+            missed.append(inside.fork(z3.Not(test)))
+            inside = inside.fork(test)
+        out = self.block(c.body, inside)
+        for x in missed:
+            # Leave out what cannot happen, since each `if` is another way to get to the next case.
+            if len(missed) == 1 or self.solver(x, 1000).check() != z3.unsat:
+                out += self.cases(left, v, x)
+            if len(out) > MAX_PATHS:
+                raise Unsupported(c.pattern, "too many paths through this function; split it into smaller ones")
+        return out
+
+    def fits(self, p: ast.pattern, v: Value, names: dict[str, tuple[Value, ast.AST]], st: State) -> z3.BoolRef:
+        """Whether a value is like this pattern. Fills in what the names in it stand for then."""
+        no, yes, what = z3.BoolVal(False), z3.BoolVal(True), ast.unparse(p)
+        if isinstance(p, ast.MatchAs) and p.pattern is None:
+            if p.name:
+                names[p.name] = v, p
+            return yes
+        if isinstance(p, ast.MatchOr):
+            return self.one_of(p, v, names, st)
+        if v.t.kind == "var" or (v.t.kind == "optional" and v.t.args[0].kind == "var"):
+            raise Unsupported(p, f"a value of any type can only be given a name or `_` in a case: {what}")
+        if v.t.kind == "optional" and not (isinstance(p, ast.MatchSingleton) and p.value is None):
+            e = self.look(v, st)
+            inner = V(v.t.args[0], payload(v.t, e), changeable(v.t))
+            return z3.And(z3.Not(is_nothing(v.t, e)), self.fits(p, inner, names, st))
+        match p:
+            case ast.MatchAs(pattern=x, name=name) if x and name:
+                names[name] = v, p
+                return self.fits(x, v, names, st)
+            case ast.MatchSingleton(value=None):
+                return is_nothing(v.t, self.look(v, st)) if v.t.kind == "optional" else z3.BoolVal(v.t == NONE)
+            case ast.MatchSingleton(value=b):
+                if v.t == INT:
+                    raise Unsupported(p, f"an int can be {b} in Python, so this is not clear; compare with a number")
+                return no if v.t != BOOL else self.look(v, st) if b else z3.Not(self.look(v, st))
+            case ast.MatchValue(value=ast.Constant() | ast.UnaryOp(operand=ast.Constant())):
+                w = self.ev(p.value, st)
+                if v.t == w.t or (v.t == FLOAT and w.t == INT):
+                    return self.equal(v, w, p, st)
+                if {v.t, w.t} <= {INT, FLOAT, BOOL}:
+                    raise Unsupported(p, f"this compares a {v.t} with a {w.t}: {what}")
+                return no
+            case ast.MatchSequence(patterns=ps):
+                return self.in_a_row(ps, v, names, st) if v.t.kind in ("list", "tuple") else no
+            case ast.MatchClass(cls=cls, patterns=ps, kwd_attrs=attrs, kwd_patterns=ks):
+                name = dotted(cls) or ""
+                if name.split(".")[0] in self.local:
+                    raise Unsupported(p, f"`{name}` is a variable here")
+                if t := self.m.records.get(name):
+                    if v.t.fields and v.t != t:
+                        raise Unsupported(p, f"whether a {v.t} is a {t} is not known here: {what}")
+                    if len(ps) > len(t.fields):
+                        raise Unsupported(p, f"{t} has only {len(t.fields)} fields: {what}")
+                    given = [*zip(t.fields, ps), *zip(attrs, ks)]
+                    if bad := next((f for f, _ in given if f not in t.fields), None):
+                        raise Unsupported(p, f"{t} has no field `{bad}` that is known here")
+                    if v.t != t:
+                        return no
+                    now = self.look(v, st)
+                    return z3.And(yes, *[self.fits(x, V(a, part(t, now, i), changeable(a)), names, st) for f, x in given for i, a in [(t.fields.index(f), t.args[t.fields.index(f)])]])
+                if name in ("int", "bool", "str", "float", "list", "dict", "set", "tuple") and len(ps) < 2 and not ks:
+                    self.builtin(p, name, st)
+                    if v.t == INT and name == "bool":
+                        raise Unsupported(p, "an int can be True or False in Python, so this is not clear")
+                    if v.t.kind != name and not (v.t == BOOL and name == "int"):
+                        return no
+                    return self.fits(ps[0], v, names, st) if ps else yes
+        raise Unsupported(p, f"this pattern is not supported: {what}")
+
+    def one_of(self, p: ast.MatchOr, v: Value, names: dict[str, tuple[Value, ast.AST]], st: State) -> z3.BoolRef:
+        """`case a | b`. Both give values to the same names, and the first one that fits counts."""
+        ways = []
+        for x in p.patterns:
+            own: dict[str, tuple[Value, ast.AST]] = {}
+            ways.append((self.fits(x, v, own, st), own))
+        last = ways[-1][1]
+        for name in last:
+            value = last[name][0]
+            for c, own in reversed(ways[:-1]):
+                other = own[name][0]
+                if other.t != value.t or changeable(value.t):
+                    raise Unsupported(p, f"`{name}` is not of one plain type in all of these; write a case for each: {ast.unparse(p)}")
+                value = V(value.t, choose(c, value.t, self.look(other, st), self.look(value, st)))
+            names[name] = value, p
+        return z3.Or(*[c for c, _ in ways])
+
+    def in_a_row(self, ps: list[ast.pattern], v: Value, names: dict[str, tuple[Value, ast.AST]], st: State) -> z3.BoolRef:
+        """`case [first, *rest]`, for a list or a tuple."""
+        star = next((i for i, x in enumerate(ps) if isinstance(x, ast.MatchStar)), None)
+        now, least = self.look(v, st), len(ps) - (star is not None)
+        n = z3.IntVal(len(v.t.args)) if v.t.kind == "tuple" else size(v.t, now)
+        enough = z3.simplify(n == least if star is None else n >= least)
+        if z3.is_false(enough):
+            return enough
+        out = [enough]
+        for i, x in enumerate(ps):
+            if isinstance(x, ast.MatchStar):
+                if x.name is None:
+                    continue
+                if v.t.kind == "tuple":
+                    raise Unsupported(x, f"a part of a tuple becomes a list here; give each item a name of its own: {ast.unparse(x)}")
+                names[x.name] = V(v.t, self.lined(v.t, n - least, lambda j, i=i: part(v.t, now, 0)[j + i]), changeable(v.t.args[0])), x  # type: ignore[misc]
+                continue
+            from_end = star is not None and i > star
+            if v.t.kind == "tuple":
+                k = len(v.t.args) - (len(ps) - i) if from_end else i
+                item = V(v.t.args[k], part(v.t, now, k), changeable(v.t.args[k]))
+            else:
+                item = self.item(v.t, now, n - (len(ps) - i) if from_end else z3.IntVal(i))
+            out.append(self.fits(x, item, names, st))
+        return z3.And(*out)
+
+    # ---- with ----
+
+    def entered(self, s: ast.With, st: State) -> list[tuple[str, State]]:
+        """`with`, as what it stands for: `__enter__`, the body, and `__exit__` however the body is left."""
+        item, *more = s.items
+        x = item.context_expr
+        body = [ast.copy_location(ast.With(more, s.body), s)] if more else s.body
+        if self.imported(x, "contextlib", "suppress", st):
+            assert isinstance(x, ast.Call)
+            if item.optional_vars or x.keywords or not all(isinstance(a, ast.Name) for a in x.args):
+                raise Unsupported(s, "suppress(...) takes built-in errors, as in `with suppress(KeyError):`")
+            if not x.args:
+                return self.block(body, st)
+            caught = ast.ExceptHandler(ast.Tuple(list(x.args), ast.Load()), None, [ast.Pass()])
+            return self.handled(self.placed_at(ast.Try(body, [caught], [], []), s), st)
+        v = self.ev(x, st)
+        if not v.t.fields:
+            raise Unsupported(s, f"`with` needs suppress(...) from contextlib, or an object of a class that has `__enter__` and `__exit__` with contracts: {ast.unparse(x)}")
+        # Not a name that code can have. The object stays the same one, whatever happens to the name it has.
+        name = f"the object of line {x.lineno}:{x.col_offset}"
+        st.env[name] = self.named(v, x, st)
+        enter, leave = (self.placed_at(ast.Call(ast.Attribute(ast.Name(name, ast.Load()), m, ast.Load()), [], []), x) for m in ("__enter__", "__exit__"))
+        self.own_calls = self.own_calls | {leave}
+        # Python looks for both before it starts.
+        if isinstance(why := self.own(v.t, "__exit__"), str):
+            raise Unsupported(s, why)
+        r = self.ev(enter, st)
+        if item.optional_vars:
+            if not isinstance(item.optional_vars, ast.Name):
+                raise Unsupported(s, f"only a name can be given here: {ast.unparse(item.optional_vars)}")
+            self.bind(item.optional_vars.id, r, x, st)
+        ends = self.attempted(self.placed_at(ast.Try(body, [], [], [ast.Expr(leave)]), s), st)
+        for _, y in ends:
+            y.env.pop(name, None)
+        return ends
+
+    def placed_at(self, new: Any, at: ast.AST) -> Any:
+        """New code in the place of what it stands for."""
+        for n in ast.walk(new):
+            if "lineno" in n._attributes and not hasattr(n, "lineno"):
+                ast.copy_location(n, at)
+        return new
 
     def handles(self, error: str) -> bool:
         return any(issubclass(getattr(builtins, error), getattr(builtins, n)) for frame in self.frames for names in frame.handlers for n in names)
@@ -909,7 +1095,10 @@ class Run(Expressions):
                     v = args[n]
                     assert isinstance(v, Ref)
                     self.write(v, self.anything(n, v, original, st), e, st)
-                r = V(g.ret, self.fresh(name, g.ret, st)) if g.ret != NONE else NOTHING
+                itself = args[first] if this and original.itself and (first := next(iter(g.params))) in args else None
+                if isinstance(itself, Ref) and itself.id in self.part_of:
+                    itself = None
+                r = itself or (V(g.ret, self.fresh(name, g.ret, st)) if g.ret != NONE else NOTHING)
                 st.abstract = True
                 st.old = before
                 with self.silently():
@@ -917,6 +1106,8 @@ class Run(Expressions):
                         st.facts.append(self.promise(p, r, args, st))
         finally:
             st.env, st.old = env, old
+        if itself:
+            return itself
         if changeable(g.ret) and not makes_new(original):
             if self.tracking and not lending:
                 raise Unsupported(e, f"what {name} returns may be one of its arguments, or something in them, which could change; return a copy from it")
@@ -1065,6 +1256,8 @@ class Run(Expressions):
 def uses(f: Function) -> set[Function]:
     """The functions that this one names, and every method with a name that it uses, since the class is not known yet."""
     called = {n.attr for n in ast.walk(f.node) if isinstance(n, ast.Attribute)}
+    if any(isinstance(n, ast.With) for n in ast.walk(f.node)):
+        called |= {"__enter__", "__exit__"}
     methods = {g for own in f.home.project.methods.values() for n, g in own.items() if n in called and isinstance(g, Function)}
     return methods | {g for n in ast.walk(f.node) if isinstance(n, (ast.Name, ast.Attribute)) and (g := f.home.functions.get(dotted(n) or ""))}
 

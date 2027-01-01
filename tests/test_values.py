@@ -38,9 +38,9 @@ def bad_index_empty(s: str) -> str:
 def bad_ensures_case(s: str) -> str:
     ensures(lambda r: r == s)
     return s + "" if s != "" else "x"
-def no_order(a: str, b: str) -> bool:
-    ensures(lambda r: r)
-    return a < b
+def no_order(a: str, b: str) -> str:
+    ensures(lambda r: r == a)
+    return max(a, b)
 def no_upper(a: str) -> str:
     ensures(lambda r: r == a)
     return a.upper()

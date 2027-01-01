@@ -1,3 +1,4 @@
+import json
 import subprocess
 from pathlib import Path
 
@@ -161,3 +162,42 @@ def test_deep_files() -> None:
         status(deep, deep)
     with pytest.raises(ValueError, match="too deeply nested"):
         audit(HEAD + deep)
+
+
+def test_a_json_report_stays_json(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    file = tmp_path / "a.py"
+    file.write_text(HEAD + "def f(n: int) -> int:\n    ensures(lambda r: r > n)\n    return n\n")
+    assert main(["audit", str(file), "--json"]) == 1
+    said = json.loads(capsys.readouterr().out)
+    assert not said["ok"] and said["functions"] == [] and "f is not" in said["errors"][0]
+    assert main(["check", str(file), "--json", "--github"]) == 1
+    both = capsys.readouterr()
+    assert not json.loads(both.out)["ok"]
+    assert "::error file=" in both.err and "line=3,title=pyproven::f: ensures: r > n" in both.err
+    # A file that cannot be read is marked as well.
+    file.write_text("def f(:\n")
+    assert main(["check", str(file), "--github"]) == 1
+    assert "::error file=" in capsys.readouterr().out
+
+
+def test_diff_of_a_with(tmp_path: Path) -> None:
+    lock = """from dataclasses import dataclass
+@dataclass
+class Lock:
+    held: bool = False
+
+    def __enter__(self) -> "Lock":
+        modifies(self)
+        ensures(lambda r: self.held)
+        self.held = True
+        return self
+
+    def __exit__(self, kind, error, trace) -> None:
+        modifies(self)
+        ensures(lambda: not self.held)
+        self.held = False
+"""
+    source = (HEAD + lock).encode()
+    assert [c.status for c in compare(source, source, 3000)] == ["ok", "ok"]
+    weak = source.replace(b"lambda: not self.held", b"lambda: self.held == False or True")
+    assert "ok" not in [c.status for c in compare(source, weak, 3000)][1:]

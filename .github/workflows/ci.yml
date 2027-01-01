@@ -29,10 +29,13 @@ jobs:
           - fuzz_classes.py --seconds 60
           - all_pairs.py --part 1/24
           - all_pairs.py --part 13/24
+          - test_match.py
+    env:
+      EVERY: 1
     steps:
       - uses: actions/checkout@v7
-      - run: python3 -m venv .venv && .venv/bin/pip install -q -e .
-      - run: .venv/bin/python tests/${{ matrix.run }}
+      - run: python3 -m venv .venv && .venv/bin/pip install -q -e . "pytest>=8"
+      - run: .venv/bin/python ${{ startsWith(matrix.run, 'test_') && '-m pytest -q' || '' }} tests/${{ matrix.run }}
   # The action as others use it. The version is one that is on PyPI, so this also works before a release.
   # It checks a file without newer features, which that version would refuse.
   action:

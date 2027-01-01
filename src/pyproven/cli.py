@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 from dataclasses import asdict
 from importlib.metadata import version
 from pathlib import Path
@@ -67,13 +68,13 @@ def text(path: Path, r: Report) -> str:
     return "\n".join(lines)
 
 
-def annotate(path: Path, line: int, message: str) -> None:
-    """GitHub shows these on the lines of a pull request."""
+def annotate(path: Path, line: int, message: str, beside: bool = False) -> None:
+    """GitHub shows these on the lines of a pull request. `beside` a JSON report they go to stderr, where it finds them too."""
     def safe(s: str) -> str:
         return s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
     where = os.path.relpath(path.resolve(), Path(os.environ.get("GITHUB_WORKSPACE") or ".").resolve())
-    print(shown(f"::error file={safe(where).replace(':', '%3A').replace(',', '%2C')},line={line},title=pyproven::{safe(message)}").replace("##[", "#%23["))
+    print(shown(f"::error file={safe(where).replace(':', '%3A').replace(',', '%2C')},line={line},title=pyproven::{safe(message)}").replace("##[", "#%23["), file=sys.stderr if beside else None)
 
 
 def python_files(paths: list[Path]) -> list[Path]:
@@ -149,6 +150,12 @@ def run_diff(args: argparse.Namespace) -> int:
         except PROBLEMS as e:
             errors.append((file, problem(e)))
     ok = not errors and all(c.status == "ok" for _, c in rows)
+    if args.github:
+        for p, c in rows:
+            for f in c.findings:
+                annotate(p, c.line, f"{c.name}: {f.message}", args.json)
+        for p, e in errors:
+            annotate(p, 1, e, args.json)
     if args.json:
         print(json.dumps({"schema": 1, "ok": ok, "functions": [{"file": str(p), "status": c.status, **asdict(c)} for p, c in rows], "errors": [f"{p}: {e}" for p, e in errors]}, indent=2).replace("##[", "#\\u0023["))
         return 0 if ok else 1
@@ -158,12 +165,8 @@ def run_diff(args: argparse.Namespace) -> int:
             say(f"    {shown(f.message)}")
             if f.example:
                 say("      for example " + ", ".join(f"{k} = {v}" for k, v in f.example.items()))
-            if args.github:
-                annotate(p, c.line, f"{c.name}: {f.message}")
     for p, e in errors:
         say(f"error {shown(os.path.relpath(p))}: {shown(e)}")
-        if args.github:
-            annotate(p, 1, e)
     say(f"\n{'PASS' if ok else 'FAIL'}  {len(rows)} contracts compared with {shown(args.base)}")
     return 0 if ok else 1
 
@@ -177,13 +180,13 @@ def run_audit(args: argparse.Namespace) -> int:
             results += [(path, a) for a in audited(m, args.timeout)]
         except PROBLEMS as e:
             errors.append((path, problem(e)))
-    for path, e in errors:
-        say(f"error {shown(path)}: {shown(e)}")
     ok = not errors
     ok &= bool(results) and not any(s.example for _, a in results for s in a.survivors)
     if args.json:
-        print(json.dumps({"schema": 1, "ok": ok, "functions": [{"file": str(p), **asdict(a)} for p, a in results]}, indent=2).replace("##[", "#\\u0023["))
+        print(json.dumps({"schema": 1, "ok": ok, "functions": [{"file": str(p), **asdict(a)} for p, a in results], "errors": [f"{p}: {e}" for p, e in errors]}, indent=2).replace("##[", "#\\u0023["))
         return 0 if ok else 1
+    for path, e in errors:
+        say(f"error {shown(path)}: {shown(e)}")
     for path, a in results:
         say(f"{'✗' if any(s.example for s in a.survivors) else '✓'} {a.name}  {a.caught}/{a.tried} changes caught, {a.harmless} harmless  {shown(path)}:{a.line}")
         for s in a.survivors:
@@ -242,16 +245,19 @@ def main(argv: list[str] | None = None) -> int:
     if not found and not errors:
         errors.append("no functions with contracts found")
     ok = not errors and all(r.status == "verified" for _, r in found)
+    if args.github:
+        for path, r in found:
+            if r.status != "verified" and r.message:
+                annotate(path, r.message_line or r.line, f"{r.name}: {r.message}", args.json)
+            for f in r.failures if r.status != "verified" else []:
+                annotate(path, f.line, f"{r.name}: {f.kind}: {f.text}. {' '.join(explain(f))}".strip(), args.json)
+        for path, e in bad:
+            annotate(path, 1, e, args.json)
     if args.json:
         print(json.dumps({"schema": 1, "solver": f"z3-solver {solver}", "ok": ok, "functions": [{"file": str(p), **asdict(r)} for p, r in found], "errors": errors}, indent=2).replace("##[", "#\\u0023["))
         return 0 if ok else 1
     for path, r in found:
         say(text(path, r))
-        if args.github and r.status != "verified":
-            if r.message:
-                annotate(path, r.message_line or r.line, f"{r.name}: {r.message}")
-            for f in r.failures:
-                annotate(path, f.line, f"{r.name}: {f.kind}: {f.text}. {' '.join(explain(f))}".strip())
     for e in errors:
         say(f"error {shown(e)}")
     counts = {s: sum(r.status == s for _, r in found) for s in MARKS}

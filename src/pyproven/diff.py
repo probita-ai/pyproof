@@ -170,12 +170,18 @@ def stand_in(source: bytes, new: Module, f: Function, g: Function, timeout: int)
     if out:
         return out
     a = deepcopy(f.node.args)
+    leaving = f.name.endswith(".__exit__")
+    if leaving:
+        # What Python gives it cannot be used in it.
+        a.vararg, a.posonlyargs, a.args = None, [], [*a.posonlyargs, *a.args][:1]
     given: list[ast.expr] = [ast.Name(p.arg, ast.Load()) for p in [*a.posonlyargs, *a.args]]
     what: ast.expr = ast.Name(f.node.name, ast.Load())
     if "." in f.name:
         # Outside the class, the object needs a type like any other parameter.
         [*a.posonlyargs, *a.args][0].annotation = ast.Name(f.name.split(".")[0], ast.Load())
         what = ast.Attribute(given.pop(0), f.node.name, ast.Load())
+    if leaving:
+        given = [ast.Constant(None)] * 3
     call: ast.expr = ast.Call(what, given, [ast.keyword(p.arg, ast.Name(p.arg, ast.Load())) for p in a.kwonlyargs])
     if f.waits:
         call = ast.Await(call)

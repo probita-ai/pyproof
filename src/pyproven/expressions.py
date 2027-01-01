@@ -523,6 +523,8 @@ class Expressions(Values):
 
     def through(self, name: str, x: ast.expr, st: State) -> Span:
         v = self.ev(x, st)
+        if v.t.kind == "optional":
+            v = self.fit(v, v.t.args[0], x, st)
         if v.t.kind in ("dict", "set"):
             order = self.ordered(v, x, st)
             s = Span(z3.IntVal(0), size(order.t, order.e), None, name, lambda i: self.item(order.t, order.e, i), self.root(x, st))
@@ -675,7 +677,8 @@ class Expressions(Values):
             b = self.fit(b, b.t.args[0], e, st)
         a, b = self.same(a, b, e, st)
         x, y = self.look(a, st), self.look(b, st)
-        if a.t not in (INT, FLOAT):
+        # Texts are compared character by character, by their numbers, as in Python.
+        if a.t not in (INT, FLOAT, STR):
             raise Unsupported(e, f"this comparison is not supported on {a.t}: {ast.unparse(e)}")
         floats = a.t == FLOAT
         match op:
@@ -737,7 +740,15 @@ class Expressions(Values):
         """Whether this calls `asyncio.sleep` or the like."""
         if any(isinstance(n, ast.Attribute) and not isinstance(n.ctx, ast.Load) and isinstance(n.value, ast.Name) and n.value.id == "asyncio" for n in ast.walk(self.m.tree)):
             return False
-        return isinstance(x, ast.Call) and ast.unparse(x.func) == f"asyncio.{name}" and "asyncio" not in self.local | st.env.keys() and self.m.bound["asyncio"] == 1 and any(isinstance(s, ast.Import) and any(a.name == "asyncio" and not a.asname for a in s.names) for s in self.m.tree.body)
+        return self.imported(x, "asyncio", name, st, by_name=False)
+
+    def imported(self, x: ast.expr, file: str, name: str, st: State, by_name: bool = True) -> bool:
+        """Whether this calls `file.name(...)`, which belongs to Python."""
+        if not isinstance(x, ast.Call):
+            return False
+        if by_name and isinstance(x.func, ast.Name) and x.func.id == name:
+            return name not in self.local | st.env.keys() and self.m.comes_from(name, file)
+        return ast.unparse(x.func) == f"{file}.{name}" and file not in self.local | st.env.keys() and self.m.bound[file] == 1 and any(isinstance(s, ast.Import) and any(a.name == file and not a.asname for a in s.names) for s in self.m.tree.body)
 
     # The calls that are waited for.
     waiting: tuple[ast.expr, ...] = ()
@@ -892,6 +903,8 @@ class Expressions(Values):
             raise Unsupported(e, "give this empty set a type, as in `s: set[int] = set()`")
         elif name in ("list", "dict", "set") and n == 1:
             v = self.ev(e.args[0], st, hint)
+            if v.t.kind == "optional":
+                v = self.fit(v, v.t.args[0], e.args[0], st)
             if v.t.kind == name:
                 return V(v.t, self.look(v, st), self.lent(v))
             if name == "list" and v.t.kind in ("dict", "set"):
@@ -909,11 +922,23 @@ class Expressions(Values):
             return t.args[t.fields.index(x.attr)] if x.attr in t.fields else None
         return t.args[-1] if t and t.kind in ("list", "dict") else None
 
+    # Calls of `__exit__` that come from a `with`, and leave out what Python gives it.
+    own_calls: set[ast.Call] = set()
+
+    def own(self, t: Type, name: str) -> Function | str:
+        """A method of a class, or why it cannot be used."""
+        g = self.m.project.methods.get(t, {}).get(name)
+        return g if isinstance(g, Function) else f"`{t}.{name}` cannot be used: {g}" if g else f"`{t}.{name}` has no contract that is known here"
+
     def own_method(self, e: ast.Call, f: ast.Attribute, v: Value, views: int, st: State) -> Value:
         """Call a method that a class has itself."""
-        g = self.m.project.methods.get(v.t, {}).get(f.attr)
-        if not isinstance(g, Function):
-            raise Unsupported(e, f"`{v.t}.{f.attr}` cannot be used: {g}" if g else f"`{v.t}.{f.attr}` has no contract that is known here")
+        if f.attr == "__exit__" and e not in self.own_calls:
+            if [ast.unparse(a) for a in e.args] != ["None"] * 3 or e.keywords:
+                raise Unsupported(e, f"`__exit__` can only be called with None three times: {ast.unparse(e)}")
+            e = ast.copy_location(ast.Call(e.func, [], []), e)
+        g = self.own(v.t, f.attr)
+        if isinstance(g, str):
+            raise Unsupported(e, g)
         self.code(e, f"call `{g.name}`")
         # The object has been worked out, and stands under the name that it is written as.
         name = ast.unparse(f.value)

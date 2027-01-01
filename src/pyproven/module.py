@@ -76,6 +76,15 @@ class Function:
     names: dict[str, Type] = field(default_factory=dict)
 
     @property
+    def itself(self) -> bool:
+        """Whether this is a method that always gives back its own object."""
+        if "." not in self.name:
+            return False
+        this = next(iter(self.params))
+        ends = [n.value for s in self.body for n in ast.walk(s) if isinstance(n, ast.Return)]
+        return bool(ends) and self.ret == self.params[this] and all(isinstance(x, ast.Name) and x.id == this for x in ends) and this not in {n for s in self.body for n in bound_names(s)}
+
+    @property
     def waits(self) -> bool:
         return isinstance(self.node, ast.AsyncFunctionDef)
 
@@ -316,7 +325,7 @@ class Module:
             return
         for s in c.body:
             # A method does not change what the fields are. Only those with a contract can be called.
-            if isinstance(s, FUNCTIONS) and not s.decorator_list and not s.name.startswith("__"):
+            if isinstance(s, FUNCTIONS) and not s.decorator_list and (not s.name.startswith("__") or s.name in ("__enter__", "__exit__")):
                 continue
             if isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) and isinstance(s.value.value, str):
                 continue
@@ -446,10 +455,20 @@ class Module:
             if isinstance(n, (ast.Yield, ast.YieldFrom, ast.Global, ast.Nonlocal)):
                 raise Unsupported(n, f"{type(n).__name__} is not supported")
         a = f.args
-        if a.vararg or a.kwarg:
+        leaving = bool(owner) and f.name == "__exit__"
+        if leaving:
+            # The error that Python gives it, if there is one, cannot be used.
+            if isinstance(f, ast.AsyncFunctionDef) or a.kwarg or a.kwonlyargs or a.defaults or len([*a.posonlyargs, *a.args]) != (1 if a.vararg else 4):
+                raise Unsupported(f, "write `def __exit__(self, kind, error, trace) -> None:` or `def __exit__(self, *args) -> None:`")
+            if ast.unparse(f.returns or ast.Constant(0)) != "None":
+                raise Unsupported(f, "`__exit__` can hide an error with what it returns, so it must return None here")
+        elif a.vararg or a.kwarg:
             raise Unsupported(f, "*args and **kwargs are not supported")
         names = self.variables(f)
         every = [*a.posonlyargs, *a.args, *a.kwonlyargs]
+        ignored = {p.arg for p in [*every[1:], *([a.vararg] if a.vararg else [])]} if leaving else set()
+        if leaving:
+            every = every[:1]
         this = [*a.posonlyargs, *a.args][:1] if owner else []
         if owner and not this:
             raise Unsupported(f, "a method needs a parameter for the object, such as self")
@@ -468,7 +487,7 @@ class Module:
         body = list(f.body)
         if isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
             body.pop(0)
-        out = Function(self, f, params, ret, set(params) | {n for s in body for n in bound_names(s)}, body=body, names=names, name=name)
+        out = Function(self, f, params, ret, set(params) | ignored | {n for s in body for n in bound_names(s)}, body=body, names=names, name=name)
         if clash := out.local & set(names):
             raise Unsupported(f, f"`{min(clash)}` is both a type variable and a variable here")
         while body and (kind := contract_call(body[0])) in ("requires", "ensures", "decreases", "modifies", "raises"):
