@@ -938,7 +938,7 @@ class Expressions(Values):
             raise Unsupported(e, "`super()` is only supported in methods, without arguments, where self keeps its value and the class has no slots")
         line = [c.name for c in self.m.line(self.f.params[this].name)]
         rest = line[line.index(self.f.where) + 1 :]
-        home = next((c for c in self.m.line(rest[0]) if any(isinstance(s, ast.FunctionDef) and s.name == f.attr for s in c.body)), None) if rest else None
+        home = next((c for c in self.m.line(rest[0]) if any(isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)) and s.name == f.attr for s in c.body)), None) if rest else None
         if not home:
             if f.attr == "__init__" and not e.args and not e.keywords and not self.f.params[this].alike:
                 # That of `object`, which does nothing.

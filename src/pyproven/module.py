@@ -396,6 +396,8 @@ class Module:
                 base = self.records.get(name)
                 if not base:
                     raise Unsupported(c, f"its base class `{name}` cannot be used" + (f": {self.unread[name]}" if name in self.unread else ""))
+                if self.line(name)[0].lineno > c.lineno:
+                    raise Unsupported(c, f"its base class `{name}` is only defined further down")
                 if base.given or getattr(c, "type_params", None):
                     raise Unsupported(c, "generic classes cannot be based on others, or the other way round")
                 if base.alike == (options is None) or (base.kind == "record") != frozen:
@@ -457,6 +459,8 @@ class Module:
                     raise Unsupported(at, str(e) if str(e).startswith("its field") else f"its field `{name}` cannot be used: {e}") from None
         if not fields:
             raise Unsupported(c, "it has no fields")
+        if options is not None and (late := next((b for a, b in zip(fields, list(fields)[1:]) if a in defaults and b not in defaults), None)):
+            raise Unsupported(c, f"its field `{late}` needs a default value, since the one before it has one")
         kind = "record" if frozen else "object"
         return Type(kind, tuple(fields.values()), c.name, tuple(fields), str(self.path or ""), tuple(names.values()), options is not None), defaults
 
@@ -487,6 +491,10 @@ class Module:
                 return self.type(types[name], x, names)
             case ast.Call(func=ast.Name(id="list" | "dict" | "set" as kind), args=[ast.Name(id=name)], keywords=[]) if name in types and (t := self.type(types[name], x, names)).kind == kind:
                 return t
+            case ast.Call(func=ast.Attribute(value=ast.Name(id=name), attr="copy"), args=[], keywords=[]) if name in types and (t := self.type(types[name], x, names)).kind in ("list", "dict", "set"):
+                return t
+            case ast.UnaryOp(op=ast.USub(), operand=ast.Constant(value=int() | float() as v)) if not isinstance(v, bool):
+                return {int: INT, float: FLOAT}[type(v)]
             case ast.Constant(value=bool() | int() | float() | str() as v):
                 return {bool: BOOL, int: INT, float: FLOAT, str: STR}[type(v)]
         raise Unsupported(x or init, "say what type it has where it gets its value, as in `self.count: int = ...`")

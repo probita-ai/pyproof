@@ -145,6 +145,7 @@ INIT = "class A:\n    x: int\n    y: int\n\n    def __init__(self, a: int) -> No
         ("self.x, self.y = a, 0", "verified"),
         ("if a > 0:\n            self.x = a\n            self.y = 1\n        else:\n            self.y = 2\n            self.x = a", "verified"),
         ("self.y = 0\n        self.x = 0\n        while self.x < a:\n            invariant(self.x <= a or self.x == 0)\n            decreases(a - self.x)\n            self.x += 1\n        self.x = a", "verified"),
+        ("self.x = a\n        while True:\n            self.y = 0\n            if a > 0:\n                break\n            a += 1", "verified"),
         ("self.x = a + 1\n        self.y = a", "not proved"),
         ("self.x = a", "unsupported"),
         ("pass", "unsupported"),
@@ -351,3 +352,16 @@ def test_counterexamples() -> None:
     r = reports("class A:\n    def __init__(self, n: int) -> None:\n        ensures(lambda: self.n > 0)\n        self.n = n\n\n\ndef f(c: Counter) -> int:\n    ensures(lambda r: r > 0)\n    return c.n\n")
     assert list(r["A.__init__"].failures[0].example) == ["n"]
     assert r["f"].failures[0].example["c"].startswith("<Counter n=")
+
+
+def test_types_that_are_plain_to_see() -> None:
+    source = "class A:\n    def __init__(self, xs: list[int]) -> None:\n        ensures(lambda: self.best == -1 and self.xs == xs and self.low == -0.5)\n        self.best = -1\n        self.low = -0.5\n        self.xs = xs.copy()\n"
+    assert status(source, "A.__init__") == "verified"
+
+
+def test_holds_with_something_in_itself() -> None:
+    from tests_plain_here import Counter, looks
+
+    c = Counter(1)
+    c.me = [c]  # type: ignore[attr-defined]
+    assert holds(looks, c) == 1

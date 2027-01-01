@@ -342,3 +342,25 @@ def test_self_type() -> None:
     assert status(source.replace("r == 2", "r == 1")) == "not proved"
     found = reports(source.replace("-> Self", "-> 'A'"))
     assert found["A.up"].status == "verified" and found["B.up"].status == "unsupported" and "`Self`" in (found["B.up"].message or "")
+
+
+def test_super_sees_async_methods() -> None:
+    source = "class A:\n    def __init__(self) -> None:\n        ensures(lambda: self.x == 0)\n        self.x = 0\n\n    def f(self) -> int:\n        ensures(lambda r: r == 1)\n        return 1\n\n\nclass B(A):\n    async def f(self) -> int:\n        return 2\n\n\nclass D(B):\n    def g(self) -> int:\n        ensures(lambda r: r == 1)\n        return super().f()\n"
+    assert status(source, "D.g") == "unsupported"
+    assert status(source.replace("async def f", "async def other"), "D.g") == "verified"
+
+
+def test_what_python_refuses_to_import() -> None:
+    a, b = "class A:\n    def f(self) -> int:\n        ensures(lambda r: r == self.x)\n        return self.x\n\n    x: int\n\n\n", "class B(A):\n    pass\n\n\n"
+    use = "def h(b: B) -> int:\n    ensures(lambda r: r == b.x)\n    return b.f()\n"
+    assert status(a + b + use, "h") == "verified"
+    assert status(b + a + use, "h") == "unsupported"
+    late = "@dataclass\nclass A:\n    x: int = 0\n\n\n@dataclass\nclass B(A):\n    y: int\n\n\ndef h(b: B) -> int:\n    ensures(lambda r: r == b.x)\n    return b.x\n"
+    assert status(late, "h") == "unsupported" and status(late.replace("y: int", "y: int = 1"), "h") == "verified"
+
+
+def test_diff_with_self() -> None:
+    source = "from typing import Self\nfrom dataclasses import dataclass\nfrom pyproven import ensures\n\n\n@dataclass(frozen=True)\nclass A:\n    n: int\n\n    def up(self, other: Self) -> Self:\n        ensures(lambda r: r.n == self.n + other.n)\n        return A(self.n + other.n)\n"
+    assert {c.status for c in compare(source.encode(), source.encode(), 5000)} == {"ok"}
+    weak = source.replace("r.n == self.n + other.n", "r.n >= self.n + other.n")
+    assert {c.status for c in compare(source.encode(), weak.encode(), 5000)} == {"weaker"}

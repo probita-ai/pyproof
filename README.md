@@ -248,7 +248,7 @@ def one(n: int) -> Stack[int]:
     return s
 ```
 
-`class Stack[T]` works too, in Python 3.12 and later. What `T` can be is the same as for generic functions, below. Where it is not clear from the fields that are given, say it, as in `Stack[int]()` or `s: Stack[int] = Stack()`. Generic classes can't be based on other classes, or the other way round.
+`class Stack[T]` works too, in Python 3.12 and later. What `T` can be is the same as for generic functions, below. Where it is not clear from the fields that are given, say it, as in `Stack[int]()` or `s: Stack[int] = Stack()`. A class with an `__init__` of its own always needs that. Generic classes can't be based on other classes, or the other way round.
 
 ### `with`
 
@@ -279,7 +279,7 @@ def visit(door: Door) -> None:
         assert door.open
 ```
 
-`__exit__` is proved for every way out of the body, as `finally` is. It must return nothing, since it could hide an error otherwise, and it can't use the error that Python gives it. `async with` is not supported.
+`__exit__` is proved for every way out of the body, as `finally` is. It must return nothing, since it could hide an error otherwise, and it can't use the error that Python gives it. `async with` is not supported. The object must be new or have a name of its own, so write `door = ...` first for one that is in a list or a field of something else.
 
 ## Any type, and functions as arguments
 

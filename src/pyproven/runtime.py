@@ -72,20 +72,22 @@ class Before(ast.NodeTransformer):
         return ast.copy_location(ast.Name(f"old {n.id}", n.ctx), n) if self.inside and n.id in self.params and n.id not in self.hidden else n
 
 
-def differs(a: Any, b: Any) -> bool:
+def differs(a: Any, b: Any, seen: frozenset[int] = frozenset()) -> bool:
     """Whether something is not what it was. Objects that only equal themselves are compared by what is in them."""
-    if a is b:
+    # Something can be in itself.
+    if a is b or id(a) in seen:
         return False
+    seen |= {id(a)}
     if type(a) is not type(b):
         return True
     if isinstance(a, list | tuple):
-        return len(a) != len(b) or any(map(differs, a, b))
+        return len(a) != len(b) or any(differs(x, y, seen) for x, y in zip(a, b))
     if isinstance(a, dict):
-        return a.keys() != b.keys() or any(differs(v, b[k]) for k, v in a.items())
+        return a.keys() != b.keys() or any(differs(v, b[k], seen) for k, v in a.items())
     if is_dataclass(a):
-        return any(differs(getattr(a, f.name), getattr(b, f.name)) for f in fields(a))
+        return any(differs(getattr(a, f.name), getattr(b, f.name), seen) for f in fields(a))
     if type(a).__eq__ is object.__eq__:
-        return differs(getattr(a, "__dict__", None), getattr(b, "__dict__", None))
+        return differs(getattr(a, "__dict__", None), getattr(b, "__dict__", None), seen)
     return bool(a != b)
 
 

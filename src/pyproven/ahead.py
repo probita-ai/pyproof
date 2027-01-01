@@ -79,7 +79,7 @@ def fingerprint(f: Function) -> str:
     # The class of an object is not known here, so every method with one of the names counts.
     methods = [signature(g) for g in in_order(uses(f)) if "." in g.name]
     # What `super()` means in it.
-    line = [[c.name, [getattr(s, "name", "") for s in c.body]] for c in f.home.line(f.params[next(iter(f.params))].name)] if f.where else []
+    line = [[c.name, [ast.dump(d) for d in c.decorator_list], [getattr(s, "name", "") for s in c.body]] for c in f.home.line(f.params[next(iter(f.params))].name)] if f.where else []
     kind = [f.where, line, ast.dump(f.node), repr(list(f.params.items())), repr(f.ret), repr(f.names), meaning(f.home, names_in(f.node)), methods]
     return hashlib.sha256(json.dumps([tools(), kind]).encode("utf-8", "surrogatepass")).hexdigest()
 

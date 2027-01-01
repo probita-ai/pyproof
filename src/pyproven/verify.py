@@ -251,7 +251,7 @@ class Run(Expressions):
         return make(t, *[self.fresh(f"{name}.{f}", a, st) if i in fields else part(t, now, i) for i, (f, a) in enumerate(zip(t.fields, t.args))])
 
     def leave(self, v: Value, at: ast.AST, st: State) -> None:
-        if late := st.missing & set(self.f.sets):
+        if (late := st.missing & set(self.f.sets)) and self.solver(st, 1000).check() != z3.unsat:
             raise Unsupported(at, f"`{self.starting}.{min(late)}` may have no value when `__init__` ends")
         self.ended(st, v)
         if isinstance(v, Ref):

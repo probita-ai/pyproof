@@ -150,6 +150,19 @@ def changes(old: Module, new: Module, now: bytes, timeout: int) -> list[Change]:
     return out
 
 
+class Named(ast.NodeTransformer):
+    """`Self` only means something in a class, so outside it is the class by its name."""
+
+    def __init__(self, owner: ast.expr) -> None:
+        self.owner = owner
+
+    def visit_Name(self, n: ast.Name) -> ast.AST:
+        return deepcopy(self.owner) if n.id == "Self" else n
+
+    def visit_Constant(self, n: ast.Constant) -> ast.AST:
+        return deepcopy(self.owner) if n.value == "Self" else n
+
+
 def stand_in(source: bytes, new: Module, f: Function, g: Function, timeout: int) -> list[Finding]:
     """Proves that the new function can be used wherever the old one was: the old contract, with a call to the new function as its body."""
     name = f"{f.name.replace('.', '_')}__before"
@@ -201,6 +214,9 @@ def stand_in(source: bytes, new: Module, f: Function, g: Function, timeout: int)
         what = ast.Attribute(given.pop(0), f.node.name, ast.Load())
     if leaving:
         given = [ast.Constant(None)] * 3
+    if "." in f.name:
+        named = Named(ast.parse(str(next(iter(f.params.values()))), mode="eval").body)
+        a, returns = named.visit(a), named.visit(deepcopy(returns)) if returns else None
     call: ast.expr = ast.Call(what, given, [ast.keyword(p.arg, ast.Name(p.arg, ast.Load())) for p in a.kwonlyargs])
     if f.waits:
         call = ast.Await(call)
