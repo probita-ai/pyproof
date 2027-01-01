@@ -199,6 +199,8 @@ def main() -> int:
     parser.add_argument("--seed", type=int, default=random.randrange(10**6))
     parser.add_argument("--seconds", type=float, default=40)
     args = parser.parse_args()
+    # First of all, so that it is known if this is stopped.
+    print(f"seed {args.seed}", flush=True)
     # Whether a promise says anything is not looked at here, and takes half the time.
     Run.trivial = lambda self, st: None  # type: ignore[method-assign]
     r, end = random.Random(args.seed), time.monotonic() + args.seconds
