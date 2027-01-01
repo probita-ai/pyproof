@@ -30,7 +30,8 @@ jobs:
           - fuzz_init.py --seconds 60
           - all_pairs.py --part 1/24
           - all_pairs.py --part 13/24
-          - test_match.py
+          - test_match.py -k names_in
+          - test_match.py -k 'not names_in'
     env:
       EVERY: 1
     steps:

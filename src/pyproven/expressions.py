@@ -1038,10 +1038,13 @@ class Expressions(Values):
 
     def own_method(self, e: ast.Call, f: ast.Attribute, v: Value, views: int, st: State) -> Value:
         """Call a method that a class has itself."""
+        original = e
         if f.attr == "__exit__" and e not in self.own_calls:
             if [ast.unparse(a) for a in e.args] != ["None"] * 3 or e.keywords:
                 raise Unsupported(e, f"`__exit__` can only be called with None three times: {ast.unparse(e)}")
             e = ast.copy_location(ast.Call(e.func, [], []), e)
+        if f.attr == "__exit__" and (was := self.stays.get(original)) is not None and not self.look(v, st).eq(was):
+            raise Unsupported(e, f"`{ast.unparse(f.value)}` is changed inside this `with`, so it may not be the same object at the end; give the object a name of its own")
         g = self.own(v.t, f.attr)
         if isinstance(g, str):
             raise Unsupported(e, g)

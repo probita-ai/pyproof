@@ -279,7 +279,7 @@ def visit(door: Door) -> None:
         assert door.open
 ```
 
-`__exit__` is proved for every way out of the body, as `finally` is. It must return nothing, since it could hide an error otherwise, and it can't use the error that Python gives it. `async with` is not supported. The object must be new or have a name of its own, so write `door = ...` first for one that is in a list or a field of something else.
+`__exit__` is proved for every way out of the body, as `finally` is. It must return nothing, since it could hide an error otherwise, and it can't use the error that Python gives it. `async with` is not supported. The object can be new, have a name, or be in a field, as in `with self.door:`, if the body leaves that field alone. One that is in a list is refused.
 
 ## Any type, and functions as arguments
 

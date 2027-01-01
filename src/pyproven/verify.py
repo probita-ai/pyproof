@@ -336,6 +336,10 @@ class Run(Expressions):
                 return self.loop(s, st)
             case ast.FunctionDef():
                 self.as_lambda(s)
+                # Python looks at the types here, also if the function is never used.
+                for said in [*(p.annotation for p in s.args.args), s.returns]:
+                    if said:
+                        self.m.parameter(s, self.f.names, said)
                 st.inner |= {s.name}
             case ast.Try():
                 return self.attempted(s, st)
@@ -394,7 +398,7 @@ class Run(Expressions):
         made = isinstance(x, ast.Lambda) or (isinstance(x, ast.Name) and x.id in st.inner)
         if made and any(frame.final for frame in self.frames):
             raise Unsupported(x, "`finally` could still change what this function looks at; return it after the try")
-        return self.function(x, want, {}, self.f.name, self.f, st, stays=True)
+        return self.function(x, want, {t: t for t in self.variables(want)}, self.f.name, self.f, st, stays=True)
 
     def give(self, v: Value, s: ast.Return, st: State, returned: list[int], packed: list[tuple[int, z3.ExprRef]]) -> None:
         """Leave the function, by way of the `finally` around this if there is one."""
@@ -523,6 +527,8 @@ class Run(Expressions):
         fits = z3.simplify(self.fits(c.pattern, v, names, st))
         if z3.is_false(fits):
             return self.cases(left, v, st)
+        if names.keys() != set(bound_names(c.pattern)):
+            raise Unsupported(c.pattern, f"what the names in this pattern stand for is not clear: {ast.unparse(c.pattern)}")
         inside, missed = st.fork(fits), [] if z3.is_true(fits) else [st.fork(z3.Not(fits))]
         # Python gives the names their values before it looks at the `if`, and leaves them when that is false.
         for name, (x, at) in names.items():
@@ -554,6 +560,9 @@ class Run(Expressions):
             return self.one_of(p, v, names, st)
         if v.t.kind == "var" or (v.t.kind == "optional" and v.t.args[0].kind == "var"):
             raise Unsupported(p, f"a value of any type can only be given a name or `_` in a case: {what}")
+        if isinstance(p, ast.MatchAs) and p.pattern and p.name and takes_none(p.pattern):
+            names[p.name] = v, p
+            return self.fits(p.pattern, v, names, st)
         if v.t.kind == "optional" and not (isinstance(p, ast.MatchSingleton) and p.value is None):
             e = self.look(v, st)
             inner = V(v.t.args[0], payload(v.t, e), changeable(v.t))
@@ -591,6 +600,8 @@ class Run(Expressions):
                     given = [*zip(t.fields, ps), *zip(attrs, ks)]
                     if bad := next((f for f, _ in given if f not in t.fields), None):
                         raise Unsupported(p, f"{t} has no field `{bad}` that is known here")
+                    if twice := set(t.fields[: len(ps)]) & set(attrs):
+                        raise Unsupported(p, f"`{min(twice)}` is there twice, by its place and by its name: {what}")
                     if not v.t.fields:
                         return no
                     t = v.t
@@ -610,7 +621,11 @@ class Run(Expressions):
         ways = []
         for x in p.patterns:
             own: dict[str, tuple[Value, ast.AST]] = {}
-            ways.append((self.fits(x, v, own, st), own))
+            # One that never fits leaves out names, and does not matter.
+            if not z3.is_false(way := z3.simplify(self.fits(x, v, own, st))):
+                ways.append((way, own))
+        if not ways:
+            return z3.BoolVal(False)
         last = ways[-1][1]
         for name in last:
             value = last[name][0]
@@ -668,8 +683,16 @@ class Run(Expressions):
             raise Unsupported(s, f"`with` needs suppress(...) from contextlib, or an object of a class that has `__enter__` and `__exit__` with contracts: {ast.unparse(x)}")
         # Not a name that code can have. The object stays the same one, whatever happens to the name it has.
         name = f"the object of line {x.lineno}:{x.col_offset}"
-        st.env[name] = self.named(v, x, st)
-        enter, leave = (self.placed_at(ast.Call(ast.Attribute(ast.Name(name, ast.Load()), m, ast.Load()), [], []), x) for m in ("__enter__", "__exit__"))
+        # One in a field is changed in its place, as long as the body leaves that field alone.
+        here = isinstance(v, V) and v.inner and self.tracking and isinstance(x, ast.Attribute) and (whole := dotted(x)) is not None
+        if here:
+            first, *rest = whole.split(".")
+            if first in bound_names(s) or any(isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Store) and n.attr in rest for n in ast.walk(s)):
+                raise Unsupported(s, f"`{whole}` is given another value inside this `with`")
+            self.views = 0
+        else:
+            st.env[name] = self.named(v, x, st)
+        enter, leave = (self.placed_at(ast.Call(ast.Attribute(deepcopy(x) if here else ast.Name(name, ast.Load()), m, ast.Load()), [], []), x) for m in ("__enter__", "__exit__"))
         self.own_calls = self.own_calls | {leave}
         # Python looks for both before it starts.
         if isinstance(why := self.own(v.t, "__exit__"), str):
@@ -679,6 +702,9 @@ class Run(Expressions):
             if not isinstance(item.optional_vars, ast.Name):
                 raise Unsupported(s, f"only a name can be given here: {ast.unparse(item.optional_vars)}")
             self.bind(item.optional_vars.id, r, x, st)
+        if here:
+            self.stays[leave] = self.look(self.ev(x, st), st)
+            self.views = 0
         ends = self.attempted(self.placed_at(ast.Try(body, [], [], [ast.Expr(leave)]), s), st)
         for _, y in ends:
             y.env.pop(name, None)
@@ -1338,6 +1364,18 @@ class Run(Expressions):
             st.facts.append(z3.ForAll(xs, z3.And(*new), patterns=[answer]))
         st.abstract = True
         return V(t, f)
+
+
+def takes_none(p: ast.pattern) -> bool:
+    """Whether None fits this pattern."""
+    match p:
+        case ast.MatchSingleton(value=None) | ast.MatchAs(pattern=None):
+            return True
+        case ast.MatchAs(pattern=ast.pattern() as x):
+            return takes_none(x)
+        case ast.MatchOr(patterns=ps):
+            return any(map(takes_none, ps))
+    return False
 
 
 def uses(f: Function) -> set[Function]:

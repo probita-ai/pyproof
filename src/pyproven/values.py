@@ -146,6 +146,8 @@ class Values:
         self.starting = next(iter(f.params)) if f.sets else None
         # Objects that were just made, and that nothing else knows yet.
         self.making: set[int] = set()
+        # For a `with` on something in a field: how that is when the body starts, by the call that ends it.
+        self.stays: dict[ast.Call, z3.ExprRef] = {}
 
     def fresh(self, name: str, t: Type, st: State) -> z3.ExprRef:
         e = fresh(name, t, self.names)

@@ -142,3 +142,8 @@ def test_any_type() -> None:
 
 def test_functions_are_not_compared() -> None:
     assert status("def f(n: int) -> bool:\n    ensures(lambda r: r)\n    return adder(n) == adder(n)\n") == "unsupported"
+
+
+def test_a_generic_function_returns_one() -> None:
+    source = "from collections.abc import Callable\nfrom typing import TypeVar\nfrom pyproven import ensures\n\nT = TypeVar('T')\n\n\ndef same(v: T) -> Callable[[T], bool]:\n    ensures(lambda f: lambda x: f(x) == (x == v))\n    return lambda x: x == v\n\n\ndef f(n: int) -> bool:\n    ensures(lambda r: r == (n == 3))\n    return same(3)(n)\n\n\ndef g(x: float) -> bool:\n    ensures(lambda r: r)\n    return same(x)(x)\n"
+    assert {r.name: r.status for r in check(source)} == {"same": "verified", "f": "verified", "g": "unsupported"}

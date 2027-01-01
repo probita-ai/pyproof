@@ -63,6 +63,9 @@ def tests(m: Module, reports: list[Report], taken: set[str]) -> tuple[set[str], 
             values = {k: ast.unparse(renamed.visit(ast.parse(v, mode="eval"))) for k, v in failure.example.items()}
             only = {p.arg for p in f.node.args.posonlyargs}
             call = ", ".join([what, *[v if k in only else f"{k}={v}" for k, v in values.items()]])
+            if what.endswith(".__exit__"):
+                # Python gives it three more, which are None if there is no error.
+                call = ", ".join([what, *values.values(), "None", "None", "None"])
             if call in seen or renamed.missing:
                 continue
             seen.add(call)

@@ -61,6 +61,9 @@ NAMED = [
     ("x", "1"), ("int(x)", "x"), ("int() as x", "x"), ("(0 | 1) as x", "x"), ("[x]", "x"), ("[x, *_]", "x"), ("[*_, x]", "x"), ("[x, *_, y]", "x * 10 + y"), ("[_, *rest]", "len(rest)"), ("[*rest, _]", "len(rest) * 10 + (rest[0] if rest else 5)"),
     ("[_, *rest, 1]", "len(rest)"), ("[*rest]", "len(rest)"), ("[1, *rest]", "sum_of(rest)"), ("(x, y)", "x * 10 + y"), ("(x, 'a', _)", "x"), ("(0, x) | (x, 0)", "x"), ("[0, x] | [x]", "x"), ("P(x)", "x"), ("P(x=n, y='b')", "n"), ("Box(n, [a, *_])", "n * 10 + a"),
     ("Box(xs=[*_, a])", "a"), ("[[x, *_], *_]", "x"), ("[[x], [y, *_]]", "x * 10 + y"), ("[*_, [*_, x]]", "x"), ("list(x)", "len(x)"), ("str(x)", "len(x)"), ("str() as x", "len(x)"), ("[x, y] as both", "x + len(both)"), ("bool(x)", "1 if x else 2"),
+    ("int(x) | str(x)", "1 if x else 2"), ("str(x) | int(x)", "1 if x else 2"), ("[x] | x", "1 if x else 2"), ("(x, _) | (x, _, _)", "x"), ("(x, _, _) | (_, x)", "x"), ("[x, _] | P(x) | int(x)", "x"), ("[[x]] | [x]", "1 if x else 2"),
+    ("None as x", "1 if x is None else 2"), ("_ as x", "1 if x else 2"), ("(None | 0) as x", "1 if x is None else 2"), ("(1 | None) as x", "1 if x is None else 2"), ("(0 | _) as x", "1 if x else 2"), ("P() as x", "x.x"), ("(None | P()) as x", "1 if x is None else 2"),
+    ("P(x, x=_)", "x"), ("Box(x, n=1)", "x"), ("[_ as x, *_]", "1 if x else 2"), ("[] | [_] as x", "len(x)"),
 ]  # fmt: skip
 
 
@@ -126,9 +129,9 @@ def test_every_pattern_with_every_value(t: str) -> None:
 def test_names_in_patterns(t: str) -> None:
     done = 0
     for (p, x), value in some(itertools.product(NAMED, VALUES[t])):
-        for guard in ("", f" if {x} != 1"):
-            last = "" if p == "x" and not guard else "        case _:\n            return -2\n"
-            body = f"    match v:\n        case {p}{guard}:\n            return {x}\n{last}    return 3\n"
+        for guard, first in (("", ""), (f" if {x} != 1", ""), ("", "    x = 5\n")):
+            last = "" if p in ("x", "[x] | x", "_ as x", "(0 | _) as x") and not guard else f"        case _:\n            return -2{' * x' if first else ''}\n"
+            body = f"{first}    match v:\n        case {p}{guard}:\n            return {x}\n{last}    return 3\n"
             try:
                 done += agree(body, t, value) == "verified"
             except TypeError:
@@ -371,3 +374,76 @@ def test_a_copy_after_a_check_for_none(use: str) -> None:
     t = "set[int]" if "set" in use else "list[int]"
     r = one(f"{SUM}def f(x: {t} | None) -> int:\n    ensures(lambda r: r >= 0 or r < 0 and x is not None)\n    if x is None:\n        return 0\n    n = 0\n    for y in x:\n        n += 1\n    return {use}\n")
     assert r.status in ("verified", "not proved") if "|" not in use else r.status == "unsupported", r
+
+
+LOCKS = '''@dataclass
+class Lock:
+    held: bool = False
+
+    def __enter__(self) -> None:
+        requires(not self.held)
+        modifies(self)
+        ensures(lambda: self.held)
+        self.held = True
+
+    def __exit__(self, kind, error, trace) -> None:
+        modifies(self)
+        ensures(lambda: not self.held)
+        self.held = False
+
+
+@dataclass
+class Shop:
+    lock: Lock
+    sold: int = 0
+
+    def other(self) -> None:
+        modifies(self)
+        ensures(lambda: self.lock.held)
+        self.lock = Lock(True)
+
+
+@dataclass
+class Town:
+    shop: Shop
+
+
+def f(s: Shop, t: Town) -> bool:
+    requires(not s.lock.held and not t.shop.lock.held)
+    modifies(s, t)
+    ensures(lambda r: r)
+    with WHAT:
+        BODY
+    return not s.lock.held and not t.shop.lock.held
+
+
+'''
+
+
+@pytest.mark.parametrize(
+    "what, body, result",
+    [
+        ("s.lock", "s.sold += 1", "verified"),
+        ("s.lock", "assert s.lock.held", "verified"),
+        ("t.shop.lock", "t.shop.sold += 1", "verified"),
+        ("s.lock, t.shop.lock", "s.sold = t.shop.sold", "verified"),
+        ("s.lock", "if s.sold > 3:\n            return True", "verified"),
+        ("s.lock", "return s.lock.held", "verified"),
+        ("s.lock", "return not s.lock.held", "not proved"),
+        # Python ends the one it started with.
+        ("s.lock", "s.lock = Lock(True)", "unsupported"),
+        ("s.lock", "s.other()", "unsupported"),
+        ("s.lock", "s = Shop(Lock())", "unsupported"),
+        ("t.shop.lock", "t.shop = Shop(Lock(True))", "unsupported"),
+        ("s.lock", "again = s\n        again.lock = Lock(True)", "unsupported"),
+        ("s.lock, s.lock", "pass", "unsupported"),
+    ],
+)
+def test_with_something_in_a_field(what: str, body: str, result: str) -> None:
+    assert one(LOCKS.replace("WHAT", what).replace("BODY", body)).status == result
+
+
+def test_types_inside_are_looked_at() -> None:
+    source = "def f() -> int:\n    ensures(lambda r: r == 1)\n    def g(x: int) -> WHAT:\n        return x\n    return 1\n"
+    assert one(source.replace("WHAT", "int")).status == "verified"
+    assert one(source.replace("WHAT", "Missing")).status == "unsupported"
