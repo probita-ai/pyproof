@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .outward import HARMLESS, Change, Thing, changes, moves_files
-from .types import BOOL, CHANGING, FLOAT, INT, KEYS, NONE, STR, Type, can_be_key, changeable
+from .types import BOOL, CHANGING, FLOAT, INT, KEYS, NONE, STR, Known, Type, can_be_key, changeable, swap, wrong_key
 
 if TYPE_CHECKING:
     from .project import Project
@@ -282,7 +282,7 @@ class Module:
                 except Unsupported as e:
                     refuse(report, e)
                 if owner:
-                    self.project.methods.setdefault(owner, {})[s.name] = self.functions.get(name) or str(report.message)
+                    self.project.methods.setdefault(owner.key, {})[s.name] = self.functions.get(name) or str(report.message)
             elif self.has_contract(s):
                 inside = [f for f in ast.walk(s) if isinstance(f, FUNCTIONS) and self.has_contract(f)]
                 why = f" ({s.name}: {self.unread[s.name]})" if isinstance(s, ast.ClassDef) and s.name in self.unread else ""
@@ -301,8 +301,14 @@ class Module:
     def record(self, c: ast.ClassDef) -> None:
         """A dataclass with plain fields and methods. Any other class is left unknown, and refused where it is used."""
         imported = any(isinstance(s, ast.ImportFrom) and s.module == "dataclasses" and s.level == 0 and any(a.name == "dataclass" and a.asname in (None, a.name) for a in s.names) for s in self.tree.body)
-        if not imported or self.bound["dataclass"] != 1 or self.bound[c.name] != 1 or c.bases or c.keywords or len(c.decorator_list) != 1 or getattr(c, "type_params", None):
+        if not imported or self.bound["dataclass"] != 1 or self.bound[c.name] != 1 or c.keywords or len(c.decorator_list) != 1:
             return
+        generic = None
+        match c.bases:
+            case [ast.Subscript(value=ast.Name(id="Generic"), slice=x)] if self.comes_from("Generic", "typing"):
+                generic = x.elts if isinstance(x, ast.Tuple) else [x]
+            case [_, *_]:
+                return
         d = c.decorator_list[0]
         # A class based on this one could stand in for it with other methods.
         if any(isinstance(n, ast.ClassDef) and any(isinstance(b, ast.Name) and b.id == c.name for b in n.bases) for n in ast.walk(self.tree)):
@@ -316,6 +322,13 @@ class Module:
             return
         # `:=` in a default value or annotation gives the class another field value.
         if any(isinstance(n, ast.NamedExpr) for n in ast.walk(c)):
+            return
+        try:
+            names = self.variables(c, [*(generic or [])])
+            if generic and len(names) != len(generic):
+                raise Unsupported(c, "Generic[...] takes type variables such as `T = TypeVar(\"T\")`")
+        except Unsupported as e:
+            self.unread[c.name] = str(e)
             return
         fields: dict[str, Type] = {}
         defaults: dict[str, ast.expr] = {}
@@ -332,7 +345,7 @@ class Module:
             if not (isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name)) or s.target.id in fields or s.target.id in methods or s.target.id.startswith("__"):
                 return
             try:
-                t = self.type(s.annotation, s)
+                t = self.type(s.annotation, s, names)
                 if s.value:
                     defaults[s.target.id] = self.start(s.value, t)
             except Unsupported as e:
@@ -344,7 +357,7 @@ class Module:
             self.unread.pop(c.name, None)
             fields[s.target.id] = t
         if fields:
-            self.records[c.name] = Type("record" if frozen else "object", tuple(fields.values()), c.name, tuple(fields), str(self.path or ""))
+            self.records[c.name] = Type("record" if frozen else "object", tuple(fields.values()), c.name, tuple(fields), str(self.path or ""), tuple(names.values()))
             self.defaults[c.name] = defaults
 
     def start(self, x: ast.expr, t: Type) -> ast.expr:
@@ -383,10 +396,15 @@ class Module:
             case ast.Name(id="int" | "bool" | "str" | "float" as name):
                 self.builtin(at, name)
                 return {"int": INT, "bool": BOOL, "str": STR, "float": FLOAT}[name]
-            case ast.Name(id=name) if name in self.records:
-                return self.records[name]
-            case ast.Attribute() if (name := dotted(node)) in self.records:
-                return self.records[name]
+            case ast.Name() | ast.Attribute() if (t := self.records.get(dotted(node) or "")):
+                if t.given:
+                    raise Unsupported(at, f"say what this is used for, as in {t.name}[{', '.join(['int'] * len(t.given))}]: {ast.unparse(node)}")
+                return t
+            case ast.Subscript(value=ast.Name() | ast.Attribute() as x) if (t := self.records.get(dotted(x) or "")):
+                ts = [self.type(p, at, names) for p in (node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice])]
+                if len(ts) != len(t.given):
+                    raise Unsupported(at, f"{t.name} takes {len(t.given)} type{'' if len(t.given) == 1 else 's'} in [...]: {ast.unparse(node)}")
+                return self.filled(t, dict(zip(t.given, ts)), at)
             case ast.BinOp(op=ast.BitOr()):
                 sides = [self.type(x, at, names) for x in (node.left, node.right)]
                 rest = [t for t in sides if t != NONE]
@@ -410,28 +428,43 @@ class Module:
         why = self.unknown.get(dotted(node) or "") if isinstance(node, ast.Attribute) else self.unread.get(node.id) if isinstance(node, ast.Name) else None
         raise Unsupported(at, f"this type is not supported: {ast.unparse(node)}" + (f" ({why})" if why else ""))
 
+    def filled(self, t: Type, known: Known, at: ast.AST) -> Type:
+        """A generic class for what it is used for."""
+        for v in t.given:
+            if changeable(known[v]) or known[v] == NONE or known[v].kind in ("optional", "call"):
+                raise Unsupported(at, f"{t.name} cannot be used for {known[v]}, only for types of values that cannot change and are not None")
+        out = swap(t, known)
+        if bad := wrong_key(out):
+            raise Unsupported(at, f"{out} would have a {bad} in it, which is not supported")
+        return out
+
     def comes_from(self, name: str, *files: str) -> bool:
         """Whether this name is the one imported from there, and nothing else."""
         return self.bound[name] == 1 and any(isinstance(s, ast.ImportFrom) and s.module in files and s.level == 0 and any(a.name == name and a.asname in (None, name) for a in s.names) for s in self.tree.body)
 
-    def variables(self, f: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[str, Type]:
-        """The type variables of a generic function: `def first[T](...)`, or `T = TypeVar("T")` where the types use it."""
+    def variables(self, f: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef, types: list[ast.expr], outer: dict[str, Type] | None = None) -> dict[str, Type]:
+        """The type variables of a generic function or class: `def first[T](...)`, or `T = TypeVar("T")` where the types use it.
+
+        `outer` are those of the class that a method is in.
+        """
         found = []
+        word = "class" if isinstance(f, ast.ClassDef) else "def"
         for p in getattr(f, "type_params", None) or []:
             if type(p).__name__ != "TypeVar" or p.bound or getattr(p, "default_value", None):
-                raise Unsupported(f, f"only plain type variables are supported, as in `def {f.name}[T](...)`: {ast.unparse(p)}")
-            if self.bound[p.name] or hasattr(builtins, p.name):
+                raise Unsupported(f, f"only plain type variables are supported, as in `{word} {f.name}[T]`: {ast.unparse(p)}")
+            if self.bound[p.name] or hasattr(builtins, p.name) or p.name in (outer or {}):
                 raise Unsupported(f, f"the type variable `{p.name}` needs a name that means nothing else in this file")
             found.append(p.name)
-        a = f.args
-        used = {n.id for x in [*(p.annotation for p in [*a.posonlyargs, *a.args, *a.kwonlyargs]), f.returns] if x for n in ast.walk(x) if isinstance(n, ast.Name)}
+        used = [n.id for x in types for n in ast.walk(x) if isinstance(n, ast.Name)]
         for s in self.tree.body:
             match s:
-                case ast.Assign(targets=[ast.Name(id=name)], value=ast.Call(func=ast.Name(id="TypeVar"), args=[ast.Constant(value=said), *more], keywords=options)) if name in used - set(found) and self.bound[name] == 1 and self.comes_from("TypeVar", "typing"):
+                case ast.Assign(targets=[ast.Name(id=name)], value=ast.Call(func=ast.Name(id="TypeVar"), args=[ast.Constant(value=said), *more], keywords=options)) if name in used and name not in found and name not in (outer or {}) and self.bound[name] == 1 and self.comes_from("TypeVar", "typing"):
                     if said != name or more or options:
                         raise Unsupported(f, f"only plain type variables are supported, as in `{name} = TypeVar(\"{name}\")`: {ast.unparse(s)}")
                     found.append(name)
-        return {n: Type("var", name=n, home=f"{self.path or ''}:{f.name}") for n in found}
+        # In the order of `Generic[K, V]`.
+        found.sort(key=lambda n: used.index(n) if n in used and isinstance(f, ast.ClassDef) else 0)
+        return {n: Type("var", name=n, home=f"{self.path or ''}:{f.name}{'.' + next(iter(outer.values())).home if outer else ''}") for n in found}
 
     def parameter(self, p: ast.AST, names: dict[str, Type], said: ast.expr | None) -> Type:
         """The type of a parameter, a result or a variable, which can also be a function."""
@@ -465,8 +498,9 @@ class Module:
                 raise Unsupported(f, "`__exit__` can hide an error with what it returns, so it must return None here")
         elif a.vararg or a.kwarg:
             raise Unsupported(f, "*args and **kwargs are not supported")
-        names = self.variables(f)
         every = [*a.posonlyargs, *a.args, *a.kwonlyargs]
+        outer = {v.name: v for v in owner.given} if owner else {}
+        names = outer | self.variables(f, [x for x in [*(p.annotation for p in every), f.returns] if x], outer)
         ignored = {p.arg for p in [*every[1:], *([a.vararg] if a.vararg else [])]} if leaving else set()
         if leaving:
             every = every[:1]

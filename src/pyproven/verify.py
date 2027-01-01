@@ -326,7 +326,7 @@ class Run(Expressions):
             case ast.While() | ast.For():
                 return self.loop(s, st)
             case ast.FunctionDef():
-                self.inside(s)
+                self.as_lambda(s)
                 st.inner |= {s.name}
             case ast.Try():
                 return self.attempted(s, st)
@@ -484,7 +484,7 @@ class Run(Expressions):
 
     # ---- functions in this one ----
 
-    def inside(self, s: ast.FunctionDef) -> ast.Lambda:
+    def as_lambda(self, s: ast.FunctionDef) -> ast.Lambda:
         """`def add(x: int) -> int: return x + n` as a lambda. It sees the variables around it as they are when it is used."""
         if s not in self.f.node.body or sum(n == s.name for x in self.f.body for n in bound_names(x)) != 1 or s.name in self.f.params:
             raise Unsupported(s, f"a function inside another one must be at its top level, with a name of its own: {s.name}")
@@ -573,15 +573,16 @@ class Run(Expressions):
                 if name.split(".")[0] in self.local:
                     raise Unsupported(p, f"`{name}` is a variable here")
                 if t := self.m.records.get(name):
-                    if v.t.fields and v.t != t:
+                    if v.t.fields and v.t.key != t.key:
                         raise Unsupported(p, f"whether a {v.t} is a {t} is not known here: {what}")
                     if len(ps) > len(t.fields):
                         raise Unsupported(p, f"{t} has only {len(t.fields)} fields: {what}")
                     given = [*zip(t.fields, ps), *zip(attrs, ks)]
                     if bad := next((f for f, _ in given if f not in t.fields), None):
                         raise Unsupported(p, f"{t} has no field `{bad}` that is known here")
-                    if v.t != t:
+                    if not v.t.fields:
                         return no
+                    t = v.t
                     now = self.look(v, st)
                     return z3.And(yes, *[self.fits(x, V(a, part(t, now, i), changeable(a)), names, st) for f, x in given for i, a in [(t.fields.index(f), t.args[t.fields.index(f)])]])
                 if name in ("int", "bool", "str", "float", "list", "dict", "set", "tuple") and len(ps) < 2 and not ks:
@@ -1175,7 +1176,7 @@ class Run(Expressions):
         return self.fresh(n, v.t, st)
 
     def variables(self, t: Type) -> list[Type]:
-        return [t] if t.kind == "var" else [v for a in t.args for v in self.variables(a)]
+        return [t] if t.kind == "var" else [v for a in (*t.args, *t.given) for v in self.variables(a)]
 
     def instance(self, name: str, g: Function, known: Known, e: ast.Call) -> Function:
         """A generic function for the types it is used with here. It is proved once, for values that nothing is known about."""
@@ -1213,7 +1214,7 @@ class Run(Expressions):
         own_type: Type | None = None
         if isinstance(x, ast.Name) and x.id in st.inner:
             s = next(s for s in self.f.node.body if isinstance(s, ast.FunctionDef) and s.name == x.id)
-            x, own_type = self.inside(s), self.says(s)
+            x, own_type = self.as_lambda(s), self.says(s)
             if len(own_type.args) == len(want.args):
                 for a, b in zip(want.args, own_type.args):
                     learn(a, b, known)

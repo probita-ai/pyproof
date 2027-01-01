@@ -22,11 +22,18 @@ class Type:
     fields: tuple[str, ...] = ()
     # The file of a class, since two files can have classes with the same name.
     home: str = ""
+    # What a generic class is used for, such as the `int` of `Stack[int]`, or its own variables where it is defined.
+    given: tuple[Type, ...] = ()
+
+    @property
+    def key(self) -> tuple[str, str]:
+        """Which class this is, whatever it is used for."""
+        return self.name, self.home
 
     def __str__(self) -> str:
         match self.kind:
             case "record" | "object" | "var":
-                return self.name
+                return self.name + (f"[{', '.join(map(str, self.given))}]" if self.given else "")
             case "call":
                 return f"Callable[[{', '.join(map(str, self.args[:-1]))}], {self.args[-1]}]"
             case "optional":
@@ -55,11 +62,16 @@ def has_float(t: Type) -> bool:
 
 def has_var(t: Type) -> bool:
     """Whether this says something about a type that is not known, such as the `T` of a generic function."""
-    return t.kind == "var" or any(map(has_var, t.args))
+    return t.kind == "var" or any(map(has_var, t.args)) or any(map(has_var, t.given))
 
 
 def can_be_key(t: Type) -> bool:
     return t in KEYS or t.kind == "var"
+
+
+def wrong_key(t: Type) -> Type | None:
+    """A dict or set in this type with keys that are not supported."""
+    return t if t.kind in ("dict", "set") and not can_be_key(t.args[0]) else next((x for a in t.args if (x := wrong_key(a))), None)
 
 
 def var_as_key(t: Type) -> bool:
@@ -71,7 +83,7 @@ Known = dict[Type, Type]
 
 def swap(t: Type, known: Known) -> Type:
     """The type with what is known put in for its variables."""
-    return known.get(t, t) if t.kind == "var" else Type(t.kind, tuple(swap(a, known) for a in t.args), t.name, t.fields, t.home) if has_var(t) else t
+    return known.get(t, t) if t.kind == "var" else Type(t.kind, tuple(swap(a, known) for a in t.args), t.name, t.fields, t.home, tuple(swap(a, known) for a in t.given)) if has_var(t) else t
 
 
 def learn(want: Type, got: Type, known: Known) -> None:
@@ -83,8 +95,8 @@ def learn(want: Type, got: Type, known: Known) -> None:
             learn(want.args[0], got.args[0] if got.kind == "optional" else got, known)
     elif got.kind == "optional":
         learn(want, got.args[0], known)
-    elif want.kind == got.kind and len(want.args) == len(got.args):
-        for a, b in zip(want.args, got.args):
+    elif want.kind == got.kind and want.key == got.key and len(want.args) == len(got.args):
+        for a, b in zip([*want.given, *want.args], [*got.given, *got.args]):
             learn(a, b, known)
 
 

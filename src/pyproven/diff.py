@@ -178,7 +178,8 @@ def stand_in(source: bytes, new: Module, f: Function, g: Function, timeout: int)
     what: ast.expr = ast.Name(f.node.name, ast.Load())
     if "." in f.name:
         # Outside the class, the object needs a type like any other parameter.
-        [*a.posonlyargs, *a.args][0].annotation = ast.Name(f.name.split(".")[0], ast.Load())
+        owner = next(iter(f.params.values()))
+        [*a.posonlyargs, *a.args][0].annotation = ast.parse(str(owner), mode="eval").body
         what = ast.Attribute(given.pop(0), f.node.name, ast.Load())
     if leaving:
         given = [ast.Constant(None)] * 3
@@ -187,6 +188,9 @@ def stand_in(source: bytes, new: Module, f: Function, g: Function, timeout: int)
         call = ast.Await(call)
     body.append(ast.Return(call) if f.ret.kind != "None" else ast.Expr(call))
     wrapper = (ast.AsyncFunctionDef if f.waits else ast.FunctionDef)(name=name, args=a, body=[*contracts, *body], decorator_list=[], returns=f.node.returns, type_params=[])
+    # `def f[T]` and `class C[T]` have their type variables with them.
+    around = [c for c in new.tree.body if isinstance(c, ast.ClassDef) and "." in f.name and c.name == f.name.split(".")[0]]
+    wrapper.type_params = [p for x in [*around, f.node] for p in getattr(x, "type_params", [])]
     used = {n.func.id for s in contracts for n in ast.walk(s) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in NAMES}
     lines = [f"from pyproven import {n}" for n in sorted(used - new.contracts)]
     tree = ast.parse(source)

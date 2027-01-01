@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import z3
 
 from .module import BUILTINS, CONTRACTS, Function, Unsupported, dotted
-from .types import BOOL, CHANGING, FLOAT, INT, NONE, STR, Type, can_be_key, changeable, facts, has_float, is_nothing, make, part, payload, size, some, nothing, sort, text
+from .types import BOOL, CHANGING, FLOAT, INT, NONE, STR, Known, Type, can_be_key, changeable, facts, has_float, is_nothing, learn, make, nothing, part, payload, size, some, sort, swap, text
 from .values import NOTHING, NeedsTracking, Ref, State, V, Value, Values
 
 ROUND = z3.RNE()
@@ -190,6 +190,8 @@ class Expressions(Values):
                 if f.t.kind != "call":
                     raise Unsupported(e, f"{f.t} is not a function: {ast.unparse(e.func)}")
                 return self.ask(f, e, st)
+            case ast.Call(func=ast.Subscript(value=ast.Name() | ast.Attribute() as x)) if (name := dotted(x)) in self.m.records and name.split(".")[0] not in self.local | st.env.keys():
+                return self.construct(self.m.records[name], self.m.defaults[name], e, st)
             case ast.Call(func=ast.Name(id=name)):
                 return self.call(name, e, st, hint)
             case ast.Call(func=ast.Attribute()):
@@ -729,7 +731,7 @@ class Expressions(Values):
         if name in BUILTINS:
             return self.built_in(name, e, st, hint)
         if name in self.m.records:
-            return self.construct(self.m.records[name], self.m.defaults[name], e, st)
+            return self.construct(self.m.records[name], self.m.defaults[name], e, st, hint)
         g = self.m.functions.get(name)
         if not g:
             bad = self.m.reports[name].message if name in self.m.reports else self.m.unknown.get(name)
@@ -858,20 +860,44 @@ class Expressions(Values):
             given[k.arg] = k.value
         return given
 
-    def construct(self, t: Type, defaults: dict[str, ast.expr], e: ast.Call, st: State) -> Value:
+    def construct(self, t: Type, defaults: dict[str, ast.expr], e: ast.Call, st: State, hint: Type | None = None) -> Value:
         given = self.arguments(list(t.fields), len(t.fields), set(), e, t.name)
+        known = self.used_for(t, hint, e)
         wants = dict(zip(t.fields, t.args))
         values, inside = {}, False
         for f, x in given.items():
-            v = self.placed(self.fit(self.ev(x, st, wants[f]), wants[f], x, st), x, st)
-            values[f] = v.e
-            inside |= v.inner
-        for f, want in wants.items():
+            want = swap(wants[f], known)
+            v = self.ev(x, st, None if self.open(wants[f], t, known) else want)
+            learn(wants[f], v.t, known)
+            if self.open(wants[f], t, known):
+                raise Unsupported(x, self.unclear(t))
+            w = self.placed(self.fit(v, swap(wants[f], known), x, st), x, st)
+            values[f] = w.e
+            inside |= w.inner
+        if any(v not in known for v in t.given):
+            raise Unsupported(e, self.unclear(t))
+        out = self.m.filled(t, known, e)
+        for f, want in zip(out.fields, out.args):
             if f not in values:
                 if f not in defaults:
                     raise Unsupported(e, f"{t.name} also needs {f}")
                 values[f] = self.plain(defaults[f], want, st)
-        return V(t, make(t, *[values[f] for f in t.fields]), inside)
+        return V(out, make(out, *[values[f] for f in t.fields]), inside)
+
+    def open(self, want: Type, t: Type, known: Known) -> bool:
+        """Whether this still depends on what the generic class `t` is used for."""
+        return (want in t.given and want not in known) or any(self.open(a, t, known) for a in (*want.args, *want.given))
+
+    def unclear(self, t: Type) -> str:
+        return f"what this {t.name} is used for is not clear; say it, as in {t.name}[{', '.join(['int'] * len(t.given))}](...), or give the variable a type"
+
+    def used_for(self, t: Type, hint: Type | None, e: ast.Call) -> Known:
+        """What is known of that before the arguments: from `Stack[int](...)`, or from the type that is wanted."""
+        if isinstance(e.func, ast.Subscript):
+            hint = self.m.type(e.func, e, self.f.names)
+        elif hint and hint.kind == "optional":
+            hint = hint.args[0]
+        return dict(zip(t.given, hint.given)) if hint and hint.key == t.key else {}
 
     def built_in(self, name: str, e: ast.Call, st: State, hint: Type | None) -> Value:
         self.builtin(e, name, st)
@@ -935,7 +961,7 @@ class Expressions(Values):
 
     def own(self, t: Type, name: str) -> Function | str:
         """A method of a class, or why it cannot be used."""
-        g = self.m.project.methods.get(t, {}).get(name)
+        g = self.m.project.methods.get(t.key, {}).get(name)
         return g if isinstance(g, Function) else f"`{t}.{name}` cannot be used: {g}" if g else f"`{t}.{name}` has no contract that is known here"
 
     def own_method(self, e: ast.Call, f: ast.Attribute, v: Value, views: int, st: State) -> Value:
