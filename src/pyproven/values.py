@@ -223,6 +223,8 @@ class Values:
             self.prove("none", f"{ast.unparse(at)} is not None", at, z3.Not(is_nothing(v.t, e)), st)
             return V(t, payload(v.t, e), changeable(t))
         hint = ". Write a float, such as 1.0" if t == FLOAT and v.t == INT else ""
+        if v.t.fields and v.t.home == t.home == str(self.f.home.path or "") and t.name in [c.name for c in self.f.home.line(v.t.name)]:
+            hint = f". A {v.t} can do other things than a {t}, so it cannot take its place here" + ("; `Self`, from typing, is the class of the object itself" if self.f.where else "")
         raise Unsupported(at, f"expected {t}, found {v.t}: {ast.unparse(at)}{hint}")
 
     def same(self, a: Value, b: Value, at: ast.AST, st: State) -> tuple[Value, Value]:

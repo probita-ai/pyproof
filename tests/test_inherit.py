@@ -334,3 +334,11 @@ def test_diff() -> None:
     # What the class above promises no longer comes with it.
     alone = source.replace(b"class Savings(Account):", b"class Savings(Account):\n    def charge(self): pass\n")
     assert {c.name: c.status for c in compare(source, alone, 5000)}["Savings.charge"] == "weaker"
+
+
+def test_self_type() -> None:
+    source = "from typing import Self\n\n\nclass A:\n    def __init__(self) -> None:\n        ensures(lambda: self.n == 0)\n        self.n = 0\n\n    def up(self) -> Self:\n        modifies(self)\n        ensures(lambda r: r.n == old(self.n) + 1 and self.n == r.n)\n        self.n += 1\n        return self\n\n\nclass B(A):\n    pass\n\n\ndef f() -> int:\n    ensures(lambda r: r == 2)\n    b = B()\n    b.up().up()\n    return b.n\n"
+    assert {r.status for r in reports(source).values()} == {"verified"}
+    assert status(source.replace("r == 2", "r == 1")) == "not proved"
+    found = reports(source.replace("-> Self", "-> 'A'"))
+    assert found["A.up"].status == "verified" and found["B.up"].status == "unsupported" and "`Self`" in (found["B.up"].message or "")

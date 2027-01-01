@@ -53,7 +53,8 @@ def tests(m: Module, reports: list[Report], taken: set[str]) -> tuple[set[str], 
             continue
         # An object of a class with its own `__init__` cannot be written down.
         making = r.name.endswith(".__init__")
-        if " in " in r.name or any(by_identity(t) for t in list(f.params.values())[making:]):
+        # What is promised of a returned function cannot be tried for every value.
+        if " in " in r.name or f.ret.kind == "call" or any(by_identity(t) for t in list(f.params.values())[making:]):
             continue
         what = r.name.removesuffix(".__init__")
         seen: set[str] = set()

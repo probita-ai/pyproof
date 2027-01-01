@@ -619,6 +619,9 @@ class Module:
             # Even where it is never reached, `yield` makes calling the function do something else.
             if isinstance(n, (ast.Yield, ast.YieldFrom, ast.Global, ast.Nonlocal)):
                 raise Unsupported(n, f"{type(n).__name__} is not supported")
+            word = n.id if isinstance(n, ast.Name) else n.attr if isinstance(n, ast.Attribute) else n.arg or "" if isinstance(n, ast.keyword) else ""
+            if owner and word.startswith("__") and not word.endswith("__"):
+                raise Unsupported(n, f"Python gives `{word}` another name inside a class; write it with one underscore")
         a = f.args
         leaving = bool(owner) and f.name == "__exit__"
         if leaving:
@@ -632,13 +635,15 @@ class Module:
         every = [*a.posonlyargs, *a.args, *a.kwonlyargs]
         outer = {v.name: v for v in owner.given} if owner else {}
         names = outer | self.variables(f, [x for x in [*(p.annotation for p in every), f.returns] if x], outer)
+        # What a method says about the class of its own object also fits the classes based on it.
+        said = names | ({"Self": owner} if owner and self.comes_from("Self", "typing") else {})
         ignored = {p.arg for p in [*every[1:], *([a.vararg] if a.vararg else [])]} if leaving else set()
         if leaving:
             every = every[:1]
         this = [*a.posonlyargs, *a.args][:1] if owner else []
         if owner and not this:
             raise Unsupported(f, "a method needs a parameter for the object, such as self")
-        params = {p.arg: owner if owner and p in this and p.annotation is None else self.parameter(p, names, p.annotation) for p in every}
+        params = {p.arg: owner if owner and p in this and p.annotation is None else self.parameter(p, said, p.annotation) for p in every}
         if owner and params[this[0].arg] != owner:
             raise Unsupported(f, f"`{this[0].arg}` must be of the class itself")
         if isinstance(f, ast.AsyncFunctionDef) and (shared := [n for n, t in params.items() if changeable(t)]):
@@ -652,7 +657,7 @@ class Module:
         starting = bool(owner) and f.name == "__init__"
         if starting and (isinstance(f, ast.AsyncFunctionDef) or ast.unparse(f.returns or ast.Constant(None)) != "None"):
             raise Unsupported(f, "`__init__` returns nothing")
-        ret = NONE if starting else self.parameter(f, names, f.returns)
+        ret = NONE if starting else self.parameter(f, said, f.returns)
         body = list(f.body)
         if isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
             body.pop(0)

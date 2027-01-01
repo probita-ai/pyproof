@@ -614,3 +614,10 @@ def test_an_equal_copy_deep_inside_needs_modifies() -> None:
     for name in ("said", "push_after", "same_number", "forget"):
         assert got[name].status == "verified", (name, got[name])
     assert got["forget_missing"].status == "not proved"
+
+
+def test_names_that_python_changes() -> None:
+    """Inside a class, `__help` means `_A__help`, which is not there."""
+    source = "from dataclasses import dataclass\nfrom pyproven import ensures\n\n\ndef __help(n: int) -> int:\n    ensures(lambda r: r == n)\n    return n\n\n\n@dataclass\nclass A:\n    n: int\n\n    def get(self) -> int:\n        ensures(lambda r: r == self.n)\n        return __help(self.n)\n"
+    assert {r.name: r.status for r in check(source)} == {"__help": "verified", "A.get": "unsupported"}
+    assert {r.status for r in check(source.replace("__help", "_help"))} == {"verified"}

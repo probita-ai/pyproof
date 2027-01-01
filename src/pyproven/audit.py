@@ -145,7 +145,9 @@ def audited(m: Module, timeout: int) -> list[Audit]:
         raise ValueError(f"audit needs a file where everything is proved; {', '.join(bad)} is not")
     out = []
     for name, f in m.functions.items():
-        if f.home is not m or not (f.ensures or f.raises):
+        # Methods that a class inherits are looked at where they are written.
+        again = f.where and name != f"{f.where}.{f.node.name}"
+        if f.home is not m or again or not (f.ensures or f.raises):
             continue
         r = Audit(name, f.node.lineno)
         out.append(r)

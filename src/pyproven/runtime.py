@@ -141,7 +141,7 @@ def holds(f: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
     for [x] in contracts["ensures"]:
         assert isinstance(x, ast.Lambda)
         if not work_out(x.body, **{a.arg: result for a in x.args.args}):
-            raise ContractError(f"{f.__name__} promises {ast.unparse(x.body)}, but the result is {result!r}")
+            raise ContractError(f"{f.__name__} promises {ast.unparse(x.body)}, " + ("which does not hold" if result is None else f"but the result is {result!r}"))
     changed = {ast.unparse(x) for xs in contracts["modifies"] for x in xs}
     if f.__name__ == "__init__":
         changed.add(next(iter(now)))
