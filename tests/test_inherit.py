@@ -362,5 +362,7 @@ def test_what_python_refuses_to_import() -> None:
 def test_diff_with_self() -> None:
     source = "from typing import Self\nfrom dataclasses import dataclass\nfrom pyproven import ensures\n\n\n@dataclass(frozen=True)\nclass A:\n    n: int\n\n    def up(self, other: Self) -> Self:\n        ensures(lambda r: r.n == self.n + other.n)\n        return A(self.n + other.n)\n"
     assert {c.status for c in compare(source.encode(), source.encode(), 5000)} == {"ok"}
+    quoted = source.replace("other: Self", "other: 'Self | None'").replace("r.n == self.n + other.n", "r.n >= self.n or other is not None").replace("self.n + other.n)", "self.n)")
+    assert {c.status for c in compare(quoted.encode(), quoted.encode(), 5000)} == {"ok"}
     weak = source.replace("r.n == self.n + other.n", "r.n >= self.n + other.n")
     assert {c.status for c in compare(source.encode(), weak.encode(), 5000)} == {"weaker"}

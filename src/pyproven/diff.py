@@ -160,7 +160,8 @@ class Named(ast.NodeTransformer):
         return deepcopy(self.owner) if n.id == "Self" else n
 
     def visit_Constant(self, n: ast.Constant) -> ast.AST:
-        return deepcopy(self.owner) if n.value == "Self" else n
+        # A type in quotes.
+        return self.visit(ast.parse(n.value, mode="eval").body) if isinstance(n.value, str) and "Self" in n.value else n
 
 
 def stand_in(source: bytes, new: Module, f: Function, g: Function, timeout: int) -> list[Finding]:

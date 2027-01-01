@@ -146,6 +146,8 @@ INIT = "class A:\n    x: int\n    y: int\n\n    def __init__(self, a: int) -> No
         ("if a > 0:\n            self.x = a\n            self.y = 1\n        else:\n            self.y = 2\n            self.x = a", "verified"),
         ("self.y = 0\n        self.x = 0\n        while self.x < a:\n            invariant(self.x <= a or self.x == 0)\n            decreases(a - self.x)\n            self.x += 1\n        self.x = a", "verified"),
         ("self.x = a\n        while True:\n            self.y = 0\n            if a > 0:\n                break\n            a += 1", "verified"),
+        ("self.y = 1\n        if a > 0:\n            self.x = a\n        elif a <= 0:\n            self.x = a", "verified"),
+        ("self.y = 1\n        if a > 0:\n            self.x = a\n        elif a < 0:\n            self.x = a", "unsupported"),
         ("self.x = a + 1\n        self.y = a", "not proved"),
         ("self.x = a", "unsupported"),
         ("pass", "unsupported"),

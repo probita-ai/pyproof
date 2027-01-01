@@ -447,3 +447,14 @@ def test_types_inside_are_looked_at() -> None:
     source = "def f() -> int:\n    ensures(lambda r: r == 1)\n    def g(x: int) -> WHAT:\n        return x\n    return 1\n"
     assert one(source.replace("WHAT", "int")).status == "verified"
     assert one(source.replace("WHAT", "Missing")).status == "unsupported"
+
+
+def test_enter_that_returns_the_object() -> None:
+    source = LOCKS.replace("-> None:\n        requires(not self.held)\n        modifies(self)\n        ensures(lambda: self.held)\n        self.held = True", "-> 'Lock':\n        requires(not self.held)\n        modifies(self)\n        ensures(lambda r: self.held)\n        self.held = True\n        return self")
+    assert "return self\n" in source
+    assert one(source.replace("WHAT", "s.lock").replace("BODY", "s.sold += 1")).status == "verified"
+    assert one(source.replace("WHAT", "s.lock").replace("BODY", "return s.lock.held is False")).status != "verified"
+    assert one(source.replace("WHAT", "s.lock as k").replace("BODY", "k.held = False")).status == "unsupported"
+    assert one(source.replace("WHAT", "s.lock").replace("BODY", "pass\n    s.lock.__enter__()\n    s.lock.__exit__(None, None, None)")).status == "verified"
+    r = one(LOCKS.replace("WHAT", "s.lock as k").replace("BODY", "pass"))
+    assert r.status == "unsupported" and "returns nothing" in r.message

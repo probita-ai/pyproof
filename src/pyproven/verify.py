@@ -251,7 +251,10 @@ class Run(Expressions):
         return make(t, *[self.fresh(f"{name}.{f}", a, st) if i in fields else part(t, now, i) for i, (f, a) in enumerate(zip(t.fields, t.args))])
 
     def leave(self, v: Value, at: ast.AST, st: State) -> None:
-        if (late := st.missing & set(self.f.sets)) and self.solver(st, 1000).check() != z3.unsat:
+        if late := st.missing & set(self.f.sets):
+            if self.solver(st, 1000).check() == z3.unsat:
+                # Nothing ever gets here.
+                return
             raise Unsupported(at, f"`{self.starting}.{min(late)}` may have no value when `__init__` ends")
         self.ended(st, v)
         if isinstance(v, Ref):
@@ -291,6 +294,7 @@ class Run(Expressions):
                 self.code(s, "wait for anything")
                 self.gathered(s.value, st)
             case ast.Expr(value=ast.Call() | ast.Await()):
+                self.dropped = s.value
                 self.ev(s.value, st)
             case ast.Assign(targets=[target]):
                 self.assign(target, s.value, st)
@@ -697,8 +701,12 @@ class Run(Expressions):
         # Python looks for both before it starts.
         if isinstance(why := self.own(v.t, "__exit__"), str):
             raise Unsupported(s, why)
+        if not item.optional_vars:
+            self.dropped = enter
         r = self.ev(enter, st)
         if item.optional_vars:
+            if r.t == NONE:
+                raise Unsupported(s, f"`__enter__` of {v.t} returns nothing, so leave out `as {ast.unparse(item.optional_vars)}`")
             if not isinstance(item.optional_vars, ast.Name):
                 raise Unsupported(s, f"only a name can be given here: {ast.unparse(item.optional_vars)}")
             self.bind(item.optional_vars.id, r, x, st)
@@ -1066,6 +1074,7 @@ class Run(Expressions):
 
     def apply(self, name: str, g: Function, e: ast.Call, st: State, this: ast.expr | None = None) -> Value:
         lending, original = self.lending is e, g
+        dropped = self.dropped is e
         waited, self.waiting = e in self.waiting, ()
         if g.waits != waited:
             raise Unsupported(e, f"{name} is async, so it needs `await` right before the call" if g.waits else f"{name} is not async, so there is nothing to wait for")
@@ -1193,7 +1202,7 @@ class Run(Expressions):
         if itself:
             return itself
         if changeable(g.ret) and not makes_new(original):
-            if self.tracking and not lending:
+            if self.tracking and not lending and not dropped:
                 raise Unsupported(e, f"what {name} returns may be one of its arguments, or something in them, which could change; return a copy from it")
             if lending:
                 # It may be any list there is, so none may change before the function returns.
