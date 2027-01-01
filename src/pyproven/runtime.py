@@ -12,7 +12,7 @@ import textwrap
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import is_dataclass
+from dataclasses import fields, is_dataclass
 from typing import Any
 
 
@@ -72,12 +72,35 @@ class Before(ast.NodeTransformer):
         return ast.copy_location(ast.Name(f"old {n.id}", n.ctx), n) if self.inside and n.id in self.params and n.id not in self.hidden else n
 
 
+def differs(a: Any, b: Any, seen: frozenset[int] = frozenset()) -> bool:
+    """Whether something is not what it was. Objects that only equal themselves are compared by what is in them."""
+    # Something can be in itself.
+    if a is b or id(a) in seen:
+        return False
+    seen |= {id(a)}
+    if type(a) is not type(b):
+        return True
+    if isinstance(a, list | tuple):
+        return len(a) != len(b) or any(differs(x, y, seen) for x, y in zip(a, b))
+    if isinstance(a, dict):
+        return a.keys() != b.keys() or any(differs(v, b[k], seen) for k, v in a.items())
+    if is_dataclass(a):
+        return any(differs(getattr(a, f.name), getattr(b, f.name), seen) for f in fields(a))
+    if type(a).__eq__ is object.__eq__:
+        return differs(getattr(a, "__dict__", None), getattr(b, "__dict__", None), seen)
+    return bool(a != b)
+
+
 def holds(f: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
     """Call a function and see whether it does all that its contract says. Raises a ContractError if not.
 
     An error that the function should not raise comes through as it is. Gives back the result, or None after an error that
-    the contract asks for.
+    the contract asks for. With a class, this calls its `__init__` and gives back the new object.
     """
+    if inspect.isclass(f):
+        new = f.__new__(f)
+        holds(f.__init__, new, *args, **kwargs)
+        return new
     if inspect.ismethod(f):
         f, args = f.__func__, (f.__self__, *args)
     tree = ast.parse(textwrap.dedent(inspect.getsource(f))).body[0]
@@ -120,9 +143,11 @@ def holds(f: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
     for [x] in contracts["ensures"]:
         assert isinstance(x, ast.Lambda)
         if not work_out(x.body, **{a.arg: result for a in x.args.args}):
-            raise ContractError(f"{f.__name__} promises {ast.unparse(x.body)}, but the result is {result!r}")
+            raise ContractError(f"{f.__name__} promises {ast.unparse(x.body)}, " + ("which does not hold" if result is None else f"but the result is {result!r}"))
     changed = {ast.unparse(x) for xs in contracts["modifies"] for x in xs}
+    if f.__name__ == "__init__":
+        changed.add(next(iter(now)))
     for name, was in before.items():
-        if name not in changed and (isinstance(was, list | dict | set) or is_dataclass(was)) and was != now[name]:
+        if name not in changed and differs(was, now[name]):
             raise ContractError(f"{f.__name__} changes {name} without saying so")
     return result

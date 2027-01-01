@@ -88,7 +88,7 @@ def prose(s: str) -> str:
 
 
 def readme(title: str) -> str:
-    """A section of the README as HTML. Only paragraphs, lists, tables and code are handled."""
+    """A section of the README as HTML. Only headings, paragraphs, lists, tables and code are handled."""
     text = (ROOT / "README.md").read_text().split(f"\n## {title}\n", 1)[1].split("\n## ", 1)[0]
     out = []
     for i, part in enumerate(re.split(r"^```\w*\n(.*?)^```$", text, flags=re.S | re.M)):
@@ -97,7 +97,9 @@ def readme(title: str) -> str:
             continue
         for block in filter(None, (b.strip() for b in part.split("\n\n"))):
             lines = block.splitlines()
-            if block.startswith("- "):
+            if block.startswith("### "):
+                out.append(f"<h3>{prose(block[4:])}</h3>")
+            elif block.startswith("- "):
                 out.append("<ul>" + "".join(f"<li>{prose(x[2:])}</li>" for x in lines) + "</ul>")
             elif block.startswith("|"):
                 rows = [[c.strip() for c in x.strip("|").split(" | ")] for x in lines if not x.startswith("| ---")]

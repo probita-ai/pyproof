@@ -73,7 +73,7 @@ class Project:
         self.compares: dict[Function, bool] = {}
         self.touched: dict[Function, set[tuple[str, int]]] = {}
         # The methods of each class that have a contract, or why one cannot be used.
-        self.methods: dict[Type, dict[str, Function | str]] = {}
+        self.methods: dict[tuple[str, str], dict[str, Function | str]] = {}
         self.runs: dict[Function, Run | Done] = {}
         # Which file imports from which, and the folder that the import started from if it was not a relative one.
         self.edges: list[tuple[Module, Module, Path | None]] = []

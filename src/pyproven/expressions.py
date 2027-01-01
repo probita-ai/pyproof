@@ -9,8 +9,8 @@ from dataclasses import dataclass
 
 import z3
 
-from .module import BUILTINS, CONTRACTS, Function, Unsupported, dotted
-from .types import BOOL, CHANGING, FLOAT, INT, NONE, STR, Type, can_be_key, changeable, facts, has_float, is_nothing, make, part, payload, size, some, nothing, sort, text
+from .module import BUILTINS, CONTRACTS, Function, Unsupported, dotted, is_super
+from .types import BOOL, CHANGING, FLOAT, INT, NONE, STR, Known, Type, can_be_key, changeable, facts, has_float, is_nothing, learn, make, nothing, part, payload, size, some, sort, swap, text
 from .values import NOTHING, NeedsTracking, Ref, State, V, Value, Values
 
 ROUND = z3.RNE()
@@ -110,6 +110,19 @@ class Expressions(Values):
         self.views = before + (isinstance(v, V) and v.inner and changeable(v.t))
         return v
 
+    def unfinished(self, v: Value | None, st: State) -> bool:
+        """Whether this is the object that `__init__` is still filling in."""
+        return bool(st.missing) and isinstance(v, Ref) and self.starting is not None and v == self.entry[self.starting]
+
+    def holder(self, e: ast.Attribute, st: State, reads: bool = True) -> Value:
+        """What `e` is a field of."""
+        if isinstance(e.value, ast.Name) and self.unfinished(v := st.env.get(e.value.id), st):
+            assert v
+            if reads and e.attr in st.missing:
+                raise Unsupported(e, f"`{ast.unparse(e)}` may have no value yet")
+            return v
+        return self.ev(e.value, st)
+
     def given(self, e: ast.expr, st: State, hint: Type | None) -> Value:
         if self.returning and not isinstance(e, (ast.Tuple, ast.List, ast.Set, ast.Dict, ast.IfExp, ast.ListComp)):
             # What is worked out on the way to a result is not itself the result, so the usual care is needed.
@@ -140,6 +153,8 @@ class Expressions(Values):
                 if name in st.env:
                     if st.env[name].t.kind == "call":
                         raise Unsupported(e, f"`{name}` is a function, which can only be called or given to another function")
+                    if self.unfinished(st.env[name], st):
+                        raise Unsupported(e, f"`{name}` can only be used once all its fields have a value: {', '.join(sorted(st.missing))}")
                     return st.env[name]
                 if name in st.errors:
                     raise Unsupported(e, f"`{name}` is an error, which can only be used in the message of another one, as in f\"...{{{name}}}\" or str({name})")
@@ -169,7 +184,7 @@ class Expressions(Values):
             case ast.Attribute():
                 if name := self.elsewhere(e, st):
                     raise Unsupported(e, f"`{name}` cannot be used: {self.m.unknown.get(name, 'functions and classes can only be called')}")
-                v = self.ev(e.value, st)
+                v = self.holder(e, st)
                 if v.t.kind == "optional" and v.t.args[0].fields:
                     v = self.fit(v, v.t.args[0], e.value, st)
                 if e.attr not in v.t.fields:
@@ -184,6 +199,14 @@ class Expressions(Values):
                 return self.mapped(e, st)
             case ast.Await():
                 return self.wait(e, st)
+            case ast.Call(func=ast.Call()):
+                # `adder(3)(4)`.
+                f = self.ev(e.func, st)
+                if f.t.kind != "call":
+                    raise Unsupported(e, f"{f.t} is not a function: {ast.unparse(e.func)}")
+                return self.ask(f, e, st)
+            case ast.Call(func=ast.Subscript(value=ast.Name() | ast.Attribute() as x)) if (name := dotted(x)) in self.m.records and name.split(".")[0] not in self.local | st.env.keys():
+                return self.construct(self.m.records[name], self.m.defaults[name], e, st)
             case ast.Call(func=ast.Name(id=name)):
                 return self.call(name, e, st, hint)
             case ast.Call(func=ast.Attribute()):
@@ -233,7 +256,10 @@ class Expressions(Values):
     def path(self, x: ast.expr, st: State) -> tuple[Ref, list[Step], Type] | None:
         """For `grid[i]` or `shop.stock`: what has a name, the places to go through from there, and what is at the end."""
         if isinstance(x, ast.Attribute):
-            found = self.path(x.value, st)
+            if isinstance(x.value, ast.Name) and isinstance(v := self.holder(x, st), Ref):
+                found: tuple[Ref, list[Step], Type] | None = (v, [], v.t)
+            else:
+                found = self.path(x.value, st)
             if not found or found[2].kind != "object" or x.attr not in found[2].fields:
                 return None
             root, steps, t = found
@@ -523,6 +549,8 @@ class Expressions(Values):
 
     def through(self, name: str, x: ast.expr, st: State) -> Span:
         v = self.ev(x, st)
+        if v.t.kind == "optional":
+            v = self.fit(v, v.t.args[0], x, st)
         if v.t.kind in ("dict", "set"):
             order = self.ordered(v, x, st)
             s = Span(z3.IntVal(0), size(order.t, order.e), None, name, lambda i: self.item(order.t, order.e, i), self.root(x, st))
@@ -675,7 +703,8 @@ class Expressions(Values):
             b = self.fit(b, b.t.args[0], e, st)
         a, b = self.same(a, b, e, st)
         x, y = self.look(a, st), self.look(b, st)
-        if a.t not in (INT, FLOAT):
+        # Texts are compared character by character, by their numbers, as in Python.
+        if a.t not in (INT, FLOAT, STR):
             raise Unsupported(e, f"this comparison is not supported on {a.t}: {ast.unparse(e)}")
         floats = a.t == FLOAT
         match op:
@@ -711,6 +740,8 @@ class Expressions(Values):
             raise Unsupported(e, f"{name}(...) must be a statement of its own")
         if name in st.env and (v := st.env[name]).t.kind == "call":
             return self.ask(v, e, st)
+        if name in st.inner:
+            raise Unsupported(e, f"`{name}` is a function inside this one, which can only be returned or given to another function")
         if name in self.local or name in st.env:
             raise Unsupported(e, f"`{name}` is a variable here")
         if name == "old":
@@ -718,10 +749,10 @@ class Expressions(Values):
         if name in BUILTINS:
             return self.built_in(name, e, st, hint)
         if name in self.m.records:
-            return self.construct(self.m.records[name], self.m.defaults[name], e, st)
+            return self.construct(self.m.records[name], self.m.defaults[name], e, st, hint)
         g = self.m.functions.get(name)
         if not g:
-            bad = self.m.reports[name].message if name in self.m.reports else self.m.unknown.get(name)
+            bad = self.m.reports[name].message if name in self.m.reports else self.m.unknown.get(name) or self.m.unread.get(name)
             raise Unsupported(e, f"`{name}` cannot be used: {bad}" if bad else f"`{name}` has no contract that is known here")
         self.code(e, f"call `{name}`")
         return self.apply(name, g, e, st)
@@ -737,7 +768,15 @@ class Expressions(Values):
         """Whether this calls `asyncio.sleep` or the like."""
         if any(isinstance(n, ast.Attribute) and not isinstance(n.ctx, ast.Load) and isinstance(n.value, ast.Name) and n.value.id == "asyncio" for n in ast.walk(self.m.tree)):
             return False
-        return isinstance(x, ast.Call) and ast.unparse(x.func) == f"asyncio.{name}" and "asyncio" not in self.local | st.env.keys() and self.m.bound["asyncio"] == 1 and any(isinstance(s, ast.Import) and any(a.name == "asyncio" and not a.asname for a in s.names) for s in self.m.tree.body)
+        return self.imported(x, "asyncio", name, st, by_name=False)
+
+    def imported(self, x: ast.expr, file: str, name: str, st: State, by_name: bool = True) -> bool:
+        """Whether this calls `file.name(...)`, which belongs to Python."""
+        if not isinstance(x, ast.Call):
+            return False
+        if by_name and isinstance(x.func, ast.Name) and x.func.id == name:
+            return name not in self.local | st.env.keys() and self.m.comes_from(name, file)
+        return ast.unparse(x.func) == f"{file}.{name}" and file not in self.local | st.env.keys() and self.m.bound[file] == 1 and any(isinstance(s, ast.Import) and any(a.name == file and not a.asname for a in s.names) for s in self.m.tree.body)
 
     # The calls that are waited for.
     waiting: tuple[ast.expr, ...] = ()
@@ -839,20 +878,98 @@ class Expressions(Values):
             given[k.arg] = k.value
         return given
 
-    def construct(self, t: Type, defaults: dict[str, ast.expr], e: ast.Call, st: State) -> Value:
+    def construct(self, t: Type, defaults: dict[str, ast.expr], e: ast.Call, st: State, hint: Type | None = None) -> Value:
+        if not t.alike:
+            return self.made(t, e, st, hint)
         given = self.arguments(list(t.fields), len(t.fields), set(), e, t.name)
+        known = self.used_for(t, hint, e)
         wants = dict(zip(t.fields, t.args))
         values, inside = {}, False
         for f, x in given.items():
-            v = self.placed(self.fit(self.ev(x, st, wants[f]), wants[f], x, st), x, st)
-            values[f] = v.e
-            inside |= v.inner
-        for f, want in wants.items():
+            want = swap(wants[f], known)
+            v = self.ev(x, st, None if self.open(wants[f], t, known) else want)
+            learn(wants[f], v.t, known)
+            if self.open(wants[f], t, known):
+                raise Unsupported(x, self.unclear(t))
+            w = self.placed(self.fit(v, swap(wants[f], known), x, st), x, st)
+            values[f] = w.e
+            inside |= w.inner
+        if any(v not in known for v in t.given):
+            raise Unsupported(e, self.unclear(t))
+        out = self.m.filled(t, known, e)
+        for f, want in zip(out.fields, out.args):
             if f not in values:
                 if f not in defaults:
                     raise Unsupported(e, f"{t.name} also needs {f}")
                 values[f] = self.plain(defaults[f], want, st)
-        return V(t, make(t, *[values[f] for f in t.fields]), inside)
+        return V(out, make(out, *[values[f] for f in t.fields]), inside)
+
+    def made(self, t: Type, e: ast.Call, st: State, hint: Type | None) -> Value:
+        """An object of a class with an `__init__` of its own, which is called like any other method."""
+        self.code(e, f"make a {t.name}")
+        known = self.used_for(t, hint, e)
+        if any(v not in known for v in t.given):
+            raise Unsupported(e, self.unclear(t))
+        g = self.own(t, "__init__")
+        if isinstance(g, str):
+            raise Unsupported(e, g)
+        t = self.m.filled(t, known, e)
+        new = self.keep(t, self.fresh(t.name, t, st), st)
+        self.making.add(new.id)
+        name = f"new {t.name}"
+        before = st.env.get(name)
+        st.env[name] = new
+        try:
+            self.apply(t.name, g, e, st, ast.copy_location(ast.Name(name, ast.Load()), e))
+        finally:
+            del st.env[name]
+            if before:
+                st.env[name] = before
+        return V(t, st.heap.pop(new.id))
+
+    def above(self, e: ast.Call, f: ast.Attribute, st: State) -> Value:
+        """`super().pay(...)`: the method as the class above this one has it, on the same object."""
+        this = next(iter(self.f.params), "")
+        call = f.value
+        assert isinstance(call, ast.Call)
+        self.builtin(e, "super", st)
+        self.code(e, "use `super()`")
+        if call.args or call.keywords or not self.f.where or this in self.reassigned or self.slots():
+            raise Unsupported(e, "`super()` is only supported in methods, without arguments, where self keeps its value and the class has no slots")
+        line = [c.name for c in self.m.line(self.f.params[this].name)]
+        rest = line[line.index(self.f.where) + 1 :]
+        home = next((c for c in self.m.line(rest[0]) if any(isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)) and s.name == f.attr for s in c.body)), None) if rest else None
+        if not home:
+            if f.attr == "__init__" and not e.args and not e.keywords and not self.f.params[this].alike:
+                # That of `object`, which does nothing.
+                return NOTHING
+            raise Unsupported(e, f"no class above this one has `{f.attr}`")
+        own = self.own(self.f.params[this], f.attr)
+        g = own if isinstance(own, Function) and own.where == home.name else self.own(self.f.params[this], f"{home.name}.{f.attr}")
+        if isinstance(g, str):
+            raise Unsupported(e, g)
+        if f.attr == "__exit__":
+            raise Unsupported(e, "`super().__exit__` is not supported")
+        return self.apply(g.name, g, e, st, ast.copy_location(ast.Name(this, ast.Load()), f))
+
+    def slots(self) -> bool:
+        """With `slots=True`, Python makes the class once more, and `super()` still looks for the first one."""
+        return any(isinstance(d, ast.Call) and any(k.arg == "slots" for k in d.keywords) for c in self.m.line(self.f.where) for d in c.decorator_list)
+
+    def open(self, want: Type, t: Type, known: Known) -> bool:
+        """Whether this still depends on what the generic class `t` is used for."""
+        return (want in t.given and want not in known) or any(self.open(a, t, known) for a in (*want.args, *want.given))
+
+    def unclear(self, t: Type) -> str:
+        return f"what this {t.name} is used for is not clear; say it, as in {t.name}[{', '.join(['int'] * len(t.given))}](...), or give the variable a type"
+
+    def used_for(self, t: Type, hint: Type | None, e: ast.Call) -> Known:
+        """What is known of that before the arguments: from `Stack[int](...)`, or from the type that is wanted."""
+        if isinstance(e.func, ast.Subscript):
+            hint = self.m.type(e.func, e, self.f.names)
+        elif hint and hint.kind == "optional":
+            hint = hint.args[0]
+        return dict(zip(t.given, hint.given)) if hint and hint.key == t.key else {}
 
     def built_in(self, name: str, e: ast.Call, st: State, hint: Type | None) -> Value:
         self.builtin(e, name, st)
@@ -892,6 +1009,8 @@ class Expressions(Values):
             raise Unsupported(e, "give this empty set a type, as in `s: set[int] = set()`")
         elif name in ("list", "dict", "set") and n == 1:
             v = self.ev(e.args[0], st, hint)
+            if v.t.kind == "optional":
+                v = self.fit(v, v.t.args[0], e.args[0], st)
             if v.t.kind == name:
                 return V(v.t, self.look(v, st), self.lent(v))
             if name == "list" and v.t.kind in ("dict", "set"):
@@ -909,11 +1028,26 @@ class Expressions(Values):
             return t.args[t.fields.index(x.attr)] if x.attr in t.fields else None
         return t.args[-1] if t and t.kind in ("list", "dict") else None
 
+    # Calls of `__exit__` that come from a `with`, and leave out what Python gives it.
+    own_calls: set[ast.Call] = set()
+
+    def own(self, t: Type, name: str) -> Function | str:
+        """A method of a class, or why it cannot be used."""
+        g = self.m.project.methods.get(t.key, {}).get(name)
+        return g if isinstance(g, Function) else f"`{t}.{name}` cannot be used: {g}" if g else f"`{t}.{name}` has no contract that is known here"
+
     def own_method(self, e: ast.Call, f: ast.Attribute, v: Value, views: int, st: State) -> Value:
         """Call a method that a class has itself."""
-        g = self.m.project.methods.get(v.t, {}).get(f.attr)
-        if not isinstance(g, Function):
-            raise Unsupported(e, f"`{v.t}.{f.attr}` cannot be used: {g}" if g else f"`{v.t}.{f.attr}` has no contract that is known here")
+        original = e
+        if f.attr == "__exit__" and e not in self.own_calls:
+            if [ast.unparse(a) for a in e.args] != ["None"] * 3 or e.keywords:
+                raise Unsupported(e, f"`__exit__` can only be called with None three times: {ast.unparse(e)}")
+            e = ast.copy_location(ast.Call(e.func, [], []), e)
+        if f.attr == "__exit__" and (was := self.stays.get(original)) is not None and not self.look(v, st).eq(was):
+            raise Unsupported(e, f"`{ast.unparse(f.value)}` is changed inside this `with`, so it may not be the same object at the end; give the object a name of its own")
+        g = self.own(v.t, f.attr)
+        if isinstance(g, str):
+            raise Unsupported(e, g)
         self.code(e, f"call `{g.name}`")
         # The object has been worked out, and stands under the name that it is written as.
         name = ast.unparse(f.value)
@@ -938,6 +1072,8 @@ class Expressions(Values):
 
     def method(self, e: ast.Call, f: ast.Attribute, st: State) -> Value:
         views = self.views
+        if is_super(f.value):
+            return self.above(e, f, st)
         if (found := self.kind_at(f.value, st)) and found.fields:
             return self.own_method(e, f, self.ev(f.value, st), views, st)
         if e.keywords or any(isinstance(a, ast.Starred) for a in e.args):
@@ -986,6 +1122,9 @@ class Expressions(Values):
 
     def write(self, v: Ref, e: z3.ExprRef, at: ast.AST, st: State) -> None:
         """Change a list, dict or set, for every name it has."""
+        if v.id in self.making:
+            st.heap[v.id] = e
+            return
         if not self.tracking:
             raise NeedsTracking
         for name, p in self.entry.items():

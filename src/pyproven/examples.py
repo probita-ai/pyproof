@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 
 from .module import Failure, Module, Report
+from .types import by_identity
 
 FIRST = '"""Counterexamples found by pyproven. `pyproven check --tests` writes this file again each time."""'
 # What a run shows as well. An invariant or a measure can be wrong without the function doing anything wrong.
@@ -50,17 +51,26 @@ def tests(m: Module, reports: list[Report], taken: set[str]) -> tuple[set[str], 
         f = m.functions.get(r.name)
         if r.status != "not proved" or not f or f.home is not m:
             continue
+        # An object of a class with its own `__init__` cannot be written down.
+        making = r.name.endswith(".__init__")
+        # What is promised of a returned function cannot be tried for every value.
+        if " in " in r.name or f.ret.kind == "call" or any(by_identity(t) for t in list(f.params.values())[making:]):
+            continue
+        what = r.name.removesuffix(".__init__")
         seen: set[str] = set()
         for failure in filter(usable, r.failures):
             renamed = Renamed(m)
             values = {k: ast.unparse(renamed.visit(ast.parse(v, mode="eval"))) for k, v in failure.example.items()}
             only = {p.arg for p in f.node.args.posonlyargs}
-            call = ", ".join([r.name, *[v if k in only else f"{k}={v}" for k, v in values.items()]])
+            call = ", ".join([what, *[v if k in only else f"{k}={v}" for k, v in values.items()]])
+            if what.endswith(".__exit__"):
+                # Python gives it three more, which are None if there is no error.
+                call = ", ".join([what, *values.values(), "None", "None", "None"])
             if call in seen or renamed.missing:
                 continue
             seen.add(call)
             names |= {r.name.split(".")[0], *renamed.used}
-            test = base = f"test_{r.name.replace('.', '_')}"
+            test = base = f"test_{what.replace('.', '_')}"
             n = 1
             while test in taken:
                 n += 1

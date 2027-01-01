@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 import z3
 
 from .module import Failure, Function, Module, Report, Unsupported
-from .types import CHANGING, FLOAT, INT, NONE, Names, Type, changeable, choose, equal, facts, fresh, has_var, is_nothing, nothing, payload, show, some
+from .types import CHANGING, FLOAT, INT, NONE, Names, Type, by_identity, changeable, choose, equal, facts, fresh, has_var, is_nothing, nothing, payload, show, some
 
 Heap = dict[int, z3.ExprRef]
 
@@ -51,9 +51,13 @@ class State:
     abstract: bool = False
     # The names that stand for an error being handled, as in `except KeyError as e`.
     errors: frozenset[str] = frozenset()
+    # The functions inside this one that have been defined by now.
+    inner: frozenset[str] = frozenset()
+    # In `__init__`, the fields of the new object that have no value yet.
+    missing: frozenset[str] = frozenset()
 
     def fork(self, *facts: z3.BoolRef) -> State:
-        return State(dict(self.env), [*self.facts, *facts], dict(self.heap), self.old, self.abstract, self.errors)
+        return State(dict(self.env), [*self.facts, *facts], dict(self.heap), self.old, self.abstract, self.errors, self.inner, self.missing)
 
 
 @dataclass
@@ -138,6 +142,14 @@ class Values:
         # The calls of async functions that were waited for.
         self.found_waiting: set[ast.expr] = set()
         self.result: tuple[Type, z3.ExprRef] | None = None
+        # The object that is being made, if this is an `__init__`.
+        self.starting = next(iter(f.params)) if f.sets else None
+        # Objects that were just made, and that nothing else knows yet.
+        self.making: set[int] = set()
+        # A call whose result nobody looks at.
+        self.dropped: ast.expr | None = None
+        # For a `with` on something in a field: how that is when the body starts, by the call that ends it.
+        self.stays: dict[ast.Call, z3.ExprRef] = {}
 
     def fresh(self, name: str, t: Type, st: State) -> z3.ExprRef:
         e = fresh(name, t, self.names)
@@ -171,6 +183,8 @@ class Values:
     def placed(self, v: Value, at: ast.AST, st: State) -> V:
         """A value about to be put inside another one."""
         shared = isinstance(v, Ref) or v.inner
+        if v.t.kind == "call":
+            raise Unsupported(at, f"a function cannot be put in something else: {ast.unparse(at)}")
         if changeable(v.t) and shared and self.returning:
             if isinstance(v, Ref):
                 self.returned.append(v.id)
@@ -213,6 +227,8 @@ class Values:
             self.prove("none", f"{ast.unparse(at)} is not None", at, z3.Not(is_nothing(v.t, e)), st)
             return V(t, payload(v.t, e), changeable(t))
         hint = ". Write a float, such as 1.0" if t == FLOAT and v.t == INT else ""
+        if v.t.fields and v.t.home == t.home == str(self.f.home.path or "") and t.name in [c.name for c in self.f.home.line(v.t.name)]:
+            hint = f". A {v.t} can do other things than a {t}, so it cannot take its place here" + ("; `Self`, from typing, is the class of the object itself" if self.f.where else "")
         raise Unsupported(at, f"expected {t}, found {v.t}: {ast.unparse(at)}{hint}")
 
     def same(self, a: Value, b: Value, at: ast.AST, st: State) -> tuple[Value, Value]:
@@ -249,6 +265,10 @@ class Values:
 
     def equal(self, a: Value, b: Value, at: ast.AST, st: State) -> z3.BoolRef:
         a, b = self.same(a, b, at, st)
+        if a.t.kind == "call":
+            raise Unsupported(at, f"two functions cannot be compared: {ast.unparse(at)}")
+        if x := by_identity(a.t):
+            raise Unsupported(at, f"`==` on a {x} asks whether it is the same object, which is not known here; compare its fields, or make it a dataclass: {ast.unparse(at)}")
         self.compares |= has_var(a.t)
         return equal(a.t, self.look(a, st), self.look(b, st), self.names)
 
@@ -291,7 +311,7 @@ class Values:
                 s.add(*[n <= 4 for v in self.entry.values() if (n := self.length(v)) is not None])
                 if s.check() == z3.sat:
                     model = s.model()
-                failure.example = {p: show(model, v.t, self.entry_heap[v.id] if isinstance(v, Ref) else v.e) for p, v in self.entry.items()}
+                failure.example = {p: show(model, v.t, self.entry_heap[v.id] if isinstance(v, Ref) else v.e) for p, v in self.entry.items() if p != self.starting}
                 if kind == "ensures" and self.result is not None:
                     failure.result = show(model, *self.result)
                 # A dict or set the solver could not spell out may not exist.

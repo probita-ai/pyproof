@@ -8,7 +8,7 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .module import Function, Module, Report, dotted
+from .module import Function, Module, Report, contract_call, dotted
 from .project import Files, load
 from .verify import check, compares, makes_new, prove, touched
 
@@ -115,6 +115,9 @@ def changes(old: Module, new: Module, now: bytes, timeout: int) -> list[Change]:
     was, has = plain(old, prove(old, timeout)), plain(new, prove(new, timeout))
     out = []
     for name in sorted(was, key=lambda n: was[n].line):
+        # Only `super()` reaches these, in the class itself.
+        if " in " in name:
+            continue
         c = Change(name, has[name].line if name in has else 1)
         out.append(c)
         if name not in has:
@@ -147,6 +150,20 @@ def changes(old: Module, new: Module, now: bytes, timeout: int) -> list[Change]:
     return out
 
 
+class Named(ast.NodeTransformer):
+    """`Self` only means something in a class, so outside it is the class by its name."""
+
+    def __init__(self, owner: ast.expr) -> None:
+        self.owner = owner
+
+    def visit_Name(self, n: ast.Name) -> ast.AST:
+        return deepcopy(self.owner) if n.id == "Self" else n
+
+    def visit_Constant(self, n: ast.Constant) -> ast.AST:
+        # A type in quotes.
+        return self.visit(ast.parse(n.value, mode="eval").body) if isinstance(n.value, str) and "Self" in n.value else n
+
+
 def stand_in(source: bytes, new: Module, f: Function, g: Function, timeout: int) -> list[Finding]:
     """Proves that the new function can be used wherever the old one was: the old contract, with a call to the new function as its body."""
     name = f"{f.name.replace('.', '_')}__before"
@@ -170,17 +187,45 @@ def stand_in(source: bytes, new: Module, f: Function, g: Function, timeout: int)
     if out:
         return out
     a = deepcopy(f.node.args)
+    returns = f.node.returns
+    leaving = f.name.endswith(".__exit__")
+    if leaving:
+        # What Python gives it cannot be used in it.
+        a.vararg, a.posonlyargs, a.args = None, [], [*a.posonlyargs, *a.args][:1]
+    if making := bool(f.sets):
+        # Making an object is a function that returns it, and what was promised of `self` is then promised of the result.
+        every = a.posonlyargs or a.args
+        this, returns = every.pop(0).arg, ast.parse(str(next(iter(f.params.values()))), mode="eval").body
+        contracts = [deepcopy(s) for s in contracts]
+        for s in contracts:
+            if isinstance(s, ast.Expr) and isinstance(s.value, ast.Call) and isinstance(x := s.value.args[0], ast.Lambda):
+                x.args.args = [ast.arg(this)]
+            elif contract_call(s) == "modifies" and isinstance(s, ast.Expr) and isinstance(s.value, ast.Call):
+                s.value.args = [x for x in s.value.args if ast.unparse(x) != this]
+        contracts = [s for s in contracts if ast.unparse(s) != "modifies()"]
     given: list[ast.expr] = [ast.Name(p.arg, ast.Load()) for p in [*a.posonlyargs, *a.args]]
     what: ast.expr = ast.Name(f.node.name, ast.Load())
-    if "." in f.name:
+    if making:
+        assert returns
+        what = returns
+    elif "." in f.name:
         # Outside the class, the object needs a type like any other parameter.
-        [*a.posonlyargs, *a.args][0].annotation = ast.Name(f.name.split(".")[0], ast.Load())
+        owner = next(iter(f.params.values()))
+        [*a.posonlyargs, *a.args][0].annotation = ast.parse(str(owner), mode="eval").body
         what = ast.Attribute(given.pop(0), f.node.name, ast.Load())
+    if leaving:
+        given = [ast.Constant(None)] * 3
+    if "." in f.name:
+        named = Named(ast.parse(str(next(iter(f.params.values()))), mode="eval").body)
+        a, returns = named.visit(a), named.visit(deepcopy(returns)) if returns else None
     call: ast.expr = ast.Call(what, given, [ast.keyword(p.arg, ast.Name(p.arg, ast.Load())) for p in a.kwonlyargs])
     if f.waits:
         call = ast.Await(call)
-    body.append(ast.Return(call) if f.ret.kind != "None" else ast.Expr(call))
-    wrapper = (ast.AsyncFunctionDef if f.waits else ast.FunctionDef)(name=name, args=a, body=[*contracts, *body], decorator_list=[], returns=f.node.returns, type_params=[])
+    body.append(ast.Return(call) if making or f.ret.kind != "None" else ast.Expr(call))
+    wrapper = (ast.AsyncFunctionDef if f.waits else ast.FunctionDef)(name=name, args=a, body=[*contracts, *body], decorator_list=[], returns=returns, type_params=[])
+    # `def f[T]` and `class C[T]` have their type variables with them.
+    around = [c for c in new.tree.body if isinstance(c, ast.ClassDef) and "." in f.name and c.name == f.name.split(".")[0]]
+    wrapper.type_params = [p for x in [*around, f.node] for p in getattr(x, "type_params", [])]
     used = {n.func.id for s in contracts for n in ast.walk(s) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in NAMES}
     lines = [f"from pyproven import {n}" for n in sorted(used - new.contracts)]
     tree = ast.parse(source)
