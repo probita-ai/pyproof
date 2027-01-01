@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 
 import z3
@@ -24,6 +24,8 @@ class Type:
     home: str = ""
     # What a generic class is used for, such as the `int` of `Stack[int]`, or its own variables where it is defined.
     given: tuple[Type, ...] = ()
+    # Whether `==` compares the fields of two objects. Without `@dataclass`, Python asks whether they are the same object.
+    alike: bool = True
 
     @property
     def key(self) -> tuple[str, str]:
@@ -60,6 +62,11 @@ def has_float(t: Type) -> bool:
     return t == FLOAT or any(map(has_float, t.args))
 
 
+def by_identity(t: Type) -> Type | None:
+    """What is in this that Python only takes as equal to itself."""
+    return t if not t.alike else next((x for a in t.args if (x := by_identity(a))), None)
+
+
 def has_var(t: Type) -> bool:
     """Whether this says something about a type that is not known, such as the `T` of a generic function."""
     return t.kind == "var" or any(map(has_var, t.args)) or any(map(has_var, t.given))
@@ -83,7 +90,7 @@ Known = dict[Type, Type]
 
 def swap(t: Type, known: Known) -> Type:
     """The type with what is known put in for its variables."""
-    return known.get(t, t) if t.kind == "var" else Type(t.kind, tuple(swap(a, known) for a in t.args), t.name, t.fields, t.home, tuple(swap(a, known) for a in t.given)) if has_var(t) else t
+    return known.get(t, t) if t.kind == "var" else replace(t, args=tuple(swap(a, known) for a in t.args), given=tuple(swap(a, known) for a in t.given)) if has_var(t) else t
 
 
 def learn(want: Type, got: Type, known: Known) -> None:
@@ -301,7 +308,9 @@ def literal(model: z3.ModelRef, t: Type, e: z3.ExprRef) -> str:
     if t.kind in ("tuple", "record", "object"):
         parts = [literal(model, a, part(t, e, i)) for i, a in enumerate(t.args)]
         if t.kind != "tuple":
-            return f"{t.name}({', '.join(f'{f}={p}' for f, p in zip(t.fields, parts))})"
+            inside = ", ".join(f"{f}={p}" for f, p in zip(t.fields, parts))
+            # This is how it is, and not how to make it.
+            return f"{t.name}({inside})" if t.alike else f"<{t.name} {inside}>"
         return f"({', '.join(parts)}{',' if len(parts) == 1 else ''})"
     n = int(literal(model, INT, size(t, e)))
     if t.kind == "list":

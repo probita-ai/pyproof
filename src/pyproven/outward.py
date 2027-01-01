@@ -51,6 +51,8 @@ class Change:
     at: ast.AST
     # The file that it is made to. None if it can reach every file that runs with it.
     target: Module | None
+    # If it can only matter to one class in that file, which has no decorator.
+    only: str = ""
 
 
 def called(n: ast.Call) -> str:
@@ -184,10 +186,10 @@ def part(t: Thing, name: str, reader: Module) -> set[Thing]:
     if name in m.inside:
         out.add(Thing("file", m.project.child(m, name)))
     if name in m.defined:
-        out.add(Thing(m.defined[name], m))
+        out.add(Thing(m.defined[name], m, name=name if m.defined[name] == "plain" else ""))
     if m.star and not out and name not in m.bound:
         out.add(Thing("file", None))
-    return {x for x in out if x.kind != "other"}
+    return out
 
 
 def plain(m: Module, name: str) -> bool:
@@ -206,6 +208,8 @@ def changes(m: Module) -> Iterator[Change]:
                 yield Change(at, t.file)
             elif t.kind == "class" and name not in HARMLESS:
                 yield Change(at, t.file)
+            elif t.kind == "plain" and name not in HARMLESS:
+                yield Change(at, t.file, t.name)
             elif t.kind == "function" and (name is None or name in CODE):
                 yield Change(at, t.file)
             elif t.kind == "sys" and name == "modules":

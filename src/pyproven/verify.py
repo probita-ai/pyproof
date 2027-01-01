@@ -146,8 +146,10 @@ class Run(Expressions):
         self.throws = [(name, self.contract(x, st)) for name, x in f.raises]
         self.start = self.measure(f.decreases, st) if f.decreases else None
         st.old = self.entry_heap
+        if self.starting:
+            st.missing = frozenset(f.params[self.starting].fields)
         if f.ensures and (f.ret != NONE or f.modifies) and not self.dry:
-            self.trivial(st.fork())
+            self.trivial(replace(st.fork(), missing=frozenset()))
         for kind, end in self.block(f.body, st):
             if kind != "next":
                 raise Unsupported(f.node, f"`{kind}` outside a loop")
@@ -249,6 +251,8 @@ class Run(Expressions):
         return make(t, *[self.fresh(f"{name}.{f}", a, st) if i in fields else part(t, now, i) for i, (f, a) in enumerate(zip(t.fields, t.args))])
 
     def leave(self, v: Value, at: ast.AST, st: State) -> None:
+        if late := st.missing & set(self.f.sets):
+            raise Unsupported(at, f"`{self.starting}.{min(late)}` may have no value when `__init__` ends")
         self.ended(st, v)
         if isinstance(v, Ref):
             self.returned = [v.id]
@@ -295,6 +299,11 @@ class Run(Expressions):
                 self.compares |= var_as_key(t)
                 if self.declared.setdefault(name, t) != t:
                     raise Unsupported(s, f"`{name}` is given two types")
+                if s.value is not None:
+                    self.assign(s.target, s.value, st)
+            case ast.AnnAssign(target=ast.Attribute()):
+                if (found := self.kind_at(s.target, st)) != self.m.parameter(s, self.f.names, s.annotation):
+                    raise Unsupported(s, f"this is not the type of that field, which is {found}" if found else f"this has no field `{s.target.attr}` that is known here")
                 if s.value is not None:
                     self.assign(s.target, s.value, st)
             case ast.AugAssign():
@@ -575,6 +584,8 @@ class Run(Expressions):
                 if t := self.m.records.get(name):
                     if v.t.fields and v.t.key != t.key:
                         raise Unsupported(p, f"whether a {v.t} is a {t} is not known here: {what}")
+                    if ps and not t.alike:
+                        raise Unsupported(p, f"{t} is not a dataclass, so its fields need their names here: {what}")
                     if len(ps) > len(t.fields):
                         raise Unsupported(p, f"{t} has only {len(t.fields)} fields: {what}")
                     given = [*zip(t.fields, ps), *zip(attrs, ks)]
@@ -784,7 +795,7 @@ class Run(Expressions):
             with self.within(target.value, target, st) as inner:
                 self.put(inner, target, v, at, st)
         else:
-            self.put(self.ev(target.value, st), target, v, at, st)
+            self.put(self.holder(target, st, False) if isinstance(target, ast.Attribute) else self.ev(target.value, st), target, v, at, st)
 
     def replaced(self, c: Ref, field: int | None, t: Type) -> None:
         """Another list or object is put in here. It may be equal to the one before, but it is not the same one, which
@@ -805,6 +816,8 @@ class Run(Expressions):
             new = self.placed(self.fit(v, c.t.args[i], at, st), at, st)
             self.replaced(c, i, c.t.args[i])
             self.write(c, self.rebuilt(self.look(c, st), [(c.t, i)], new.e), target, st)
+            if self.unfinished(c, st):
+                st.missing -= {target.attr}
             return
         if not isinstance(c, Ref) or c.t.kind not in ("list", "dict") or isinstance(target.slice, ast.Slice):
             raise Unsupported(target, f"this cannot be changed here: {ast.unparse(target)}")
@@ -1051,7 +1064,8 @@ class Run(Expressions):
             if (t := g.params[n]).kind == "call":
                 continue
             want = swap(t, known)
-            v = self.ev(x, st, None if has_var(t) and set(self.variables(t)) - set(known) else want)
+            # A new object goes on to be filled in by the `__init__` above this one.
+            v = st.env[x.id] if x is this and g.sets and isinstance(x, ast.Name) else self.ev(x, st, None if has_var(t) and set(self.variables(t)) - set(known) else want)
             learn(t, v.t, known)
             values[n] = self.named(v, x, st) if n in g.modifies else v
         # A function looks at the variables it uses only when it is called.
@@ -1078,7 +1092,7 @@ class Run(Expressions):
             v = args[n]
             if not isinstance(v, Ref):
                 raise Unsupported(e, f"{name} changes {n}, so it needs a list, dict or set with a name")
-            if any(map(changeable, v.t.args)):
+            if any(map(changeable, v.t.args)) and v.id not in self.making:
                 # It may change the lists inside this one as well.
                 self.views = views
                 for f in ({i for m, i in touched(original) if m == n} if v.t.kind == "object" else {None}):
@@ -1137,6 +1151,8 @@ class Run(Expressions):
                     v = args[n]
                     assert isinstance(v, Ref)
                     self.write(v, self.anything(n, v, original, st), e, st)
+                if g.sets and self.unfinished(made := args[next(iter(g.params))], st):
+                    st.missing -= set(g.sets)
                 itself = args[first] if this and original.itself and (first := next(iter(g.params))) in args else None
                 if isinstance(itself, Ref) and itself.id in self.part_of:
                     itself = None
@@ -1329,7 +1345,9 @@ def uses(f: Function) -> set[Function]:
     called = {n.attr for n in ast.walk(f.node) if isinstance(n, ast.Attribute)}
     if any(isinstance(n, ast.With) for n in ast.walk(f.node)):
         called |= {"__enter__", "__exit__"}
-    methods = {g for own in f.home.project.methods.values() for n, g in own.items() if n in called and isinstance(g, Function)}
+    if any(isinstance(n, (ast.Name, ast.Attribute)) and (t := f.home.records.get(dotted(n) or "")) and not t.alike for n in ast.walk(f.node)):
+        called.add("__init__")
+    methods = {g for own in f.home.project.methods.values() for n, g in own.items() if n.split(".")[-1] in called and isinstance(g, Function)}
     return methods | {g for n in ast.walk(f.node) if isinstance(n, (ast.Name, ast.Attribute)) and (g := f.home.functions.get(dotted(n) or ""))}
 
 

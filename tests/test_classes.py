@@ -155,7 +155,6 @@ def test_bad(name: str) -> None:
     ("    n: int", "    n: int\n\n    def __post_init__(self) -> None:\n        self.n = 1"),
     ("    n: int", "    n: int\n\n    def __eq__(self, other: object) -> bool:\n        return True"),
     ("class A:", "class A(Base):"),
-    ("def use", "@dataclass\nclass C(A):\n    pass\n\n\ndef use"),
     ("def use", "def put(self: A) -> None:\n    self.n = 9\n\n\nA.add = put\n\n\ndef use"),
     ("    def add", "    def add(self) -> None:\n        pass\n\n    def add"),
     ("    def add", "    @staticmethod\n    def add"),

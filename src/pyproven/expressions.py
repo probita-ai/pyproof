@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 import z3
 
-from .module import BUILTINS, CONTRACTS, Function, Unsupported, dotted
+from .module import BUILTINS, CONTRACTS, Function, Unsupported, dotted, is_super
 from .types import BOOL, CHANGING, FLOAT, INT, NONE, STR, Known, Type, can_be_key, changeable, facts, has_float, is_nothing, learn, make, nothing, part, payload, size, some, sort, swap, text
 from .values import NOTHING, NeedsTracking, Ref, State, V, Value, Values
 
@@ -110,6 +110,19 @@ class Expressions(Values):
         self.views = before + (isinstance(v, V) and v.inner and changeable(v.t))
         return v
 
+    def unfinished(self, v: Value | None, st: State) -> bool:
+        """Whether this is the object that `__init__` is still filling in."""
+        return bool(st.missing) and isinstance(v, Ref) and self.starting is not None and v == self.entry[self.starting]
+
+    def holder(self, e: ast.Attribute, st: State, reads: bool = True) -> Value:
+        """What `e` is a field of."""
+        if isinstance(e.value, ast.Name) and self.unfinished(v := st.env.get(e.value.id), st):
+            assert v
+            if reads and e.attr in st.missing:
+                raise Unsupported(e, f"`{ast.unparse(e)}` may have no value yet")
+            return v
+        return self.ev(e.value, st)
+
     def given(self, e: ast.expr, st: State, hint: Type | None) -> Value:
         if self.returning and not isinstance(e, (ast.Tuple, ast.List, ast.Set, ast.Dict, ast.IfExp, ast.ListComp)):
             # What is worked out on the way to a result is not itself the result, so the usual care is needed.
@@ -140,6 +153,8 @@ class Expressions(Values):
                 if name in st.env:
                     if st.env[name].t.kind == "call":
                         raise Unsupported(e, f"`{name}` is a function, which can only be called or given to another function")
+                    if self.unfinished(st.env[name], st):
+                        raise Unsupported(e, f"`{name}` can only be used once all its fields have a value: {', '.join(sorted(st.missing))}")
                     return st.env[name]
                 if name in st.errors:
                     raise Unsupported(e, f"`{name}` is an error, which can only be used in the message of another one, as in f\"...{{{name}}}\" or str({name})")
@@ -169,7 +184,7 @@ class Expressions(Values):
             case ast.Attribute():
                 if name := self.elsewhere(e, st):
                     raise Unsupported(e, f"`{name}` cannot be used: {self.m.unknown.get(name, 'functions and classes can only be called')}")
-                v = self.ev(e.value, st)
+                v = self.holder(e, st)
                 if v.t.kind == "optional" and v.t.args[0].fields:
                     v = self.fit(v, v.t.args[0], e.value, st)
                 if e.attr not in v.t.fields:
@@ -241,7 +256,10 @@ class Expressions(Values):
     def path(self, x: ast.expr, st: State) -> tuple[Ref, list[Step], Type] | None:
         """For `grid[i]` or `shop.stock`: what has a name, the places to go through from there, and what is at the end."""
         if isinstance(x, ast.Attribute):
-            found = self.path(x.value, st)
+            if isinstance(x.value, ast.Name) and isinstance(v := self.holder(x, st), Ref):
+                found: tuple[Ref, list[Step], Type] | None = (v, [], v.t)
+            else:
+                found = self.path(x.value, st)
             if not found or found[2].kind != "object" or x.attr not in found[2].fields:
                 return None
             root, steps, t = found
@@ -734,7 +752,7 @@ class Expressions(Values):
             return self.construct(self.m.records[name], self.m.defaults[name], e, st, hint)
         g = self.m.functions.get(name)
         if not g:
-            bad = self.m.reports[name].message if name in self.m.reports else self.m.unknown.get(name)
+            bad = self.m.reports[name].message if name in self.m.reports else self.m.unknown.get(name) or self.m.unread.get(name)
             raise Unsupported(e, f"`{name}` cannot be used: {bad}" if bad else f"`{name}` has no contract that is known here")
         self.code(e, f"call `{name}`")
         return self.apply(name, g, e, st)
@@ -861,6 +879,8 @@ class Expressions(Values):
         return given
 
     def construct(self, t: Type, defaults: dict[str, ast.expr], e: ast.Call, st: State, hint: Type | None = None) -> Value:
+        if not t.alike:
+            return self.made(t, e, st, hint)
         given = self.arguments(list(t.fields), len(t.fields), set(), e, t.name)
         known = self.used_for(t, hint, e)
         wants = dict(zip(t.fields, t.args))
@@ -883,6 +903,58 @@ class Expressions(Values):
                     raise Unsupported(e, f"{t.name} also needs {f}")
                 values[f] = self.plain(defaults[f], want, st)
         return V(out, make(out, *[values[f] for f in t.fields]), inside)
+
+    def made(self, t: Type, e: ast.Call, st: State, hint: Type | None) -> Value:
+        """An object of a class with an `__init__` of its own, which is called like any other method."""
+        self.code(e, f"make a {t.name}")
+        known = self.used_for(t, hint, e)
+        if any(v not in known for v in t.given):
+            raise Unsupported(e, self.unclear(t))
+        g = self.own(t, "__init__")
+        if isinstance(g, str):
+            raise Unsupported(e, g)
+        t = self.m.filled(t, known, e)
+        new = self.keep(t, self.fresh(t.name, t, st), st)
+        self.making.add(new.id)
+        name = f"new {t.name}"
+        before = st.env.get(name)
+        st.env[name] = new
+        try:
+            self.apply(t.name, g, e, st, ast.copy_location(ast.Name(name, ast.Load()), e))
+        finally:
+            del st.env[name]
+            if before:
+                st.env[name] = before
+        return V(t, st.heap.pop(new.id))
+
+    def above(self, e: ast.Call, f: ast.Attribute, st: State) -> Value:
+        """`super().pay(...)`: the method as the class above this one has it, on the same object."""
+        this = next(iter(self.f.params), "")
+        call = f.value
+        assert isinstance(call, ast.Call)
+        self.builtin(e, "super", st)
+        self.code(e, "use `super()`")
+        if call.args or call.keywords or not self.f.where or this in self.reassigned or self.slots():
+            raise Unsupported(e, "`super()` is only supported in methods, without arguments, where self keeps its value and the class has no slots")
+        line = [c.name for c in self.m.line(self.f.params[this].name)]
+        rest = line[line.index(self.f.where) + 1 :]
+        home = next((c for c in self.m.line(rest[0]) if any(isinstance(s, ast.FunctionDef) and s.name == f.attr for s in c.body)), None) if rest else None
+        if not home:
+            if f.attr == "__init__" and not e.args and not e.keywords and not self.f.params[this].alike:
+                # That of `object`, which does nothing.
+                return NOTHING
+            raise Unsupported(e, f"no class above this one has `{f.attr}`")
+        own = self.own(self.f.params[this], f.attr)
+        g = own if isinstance(own, Function) and own.where == home.name else self.own(self.f.params[this], f"{home.name}.{f.attr}")
+        if isinstance(g, str):
+            raise Unsupported(e, g)
+        if f.attr == "__exit__":
+            raise Unsupported(e, "`super().__exit__` is not supported")
+        return self.apply(g.name, g, e, st, ast.copy_location(ast.Name(this, ast.Load()), f))
+
+    def slots(self) -> bool:
+        """With `slots=True`, Python makes the class once more, and `super()` still looks for the first one."""
+        return any(isinstance(d, ast.Call) and any(k.arg == "slots" for k in d.keywords) for c in self.m.line(self.f.where) for d in c.decorator_list)
 
     def open(self, want: Type, t: Type, known: Known) -> bool:
         """Whether this still depends on what the generic class `t` is used for."""
@@ -997,6 +1069,8 @@ class Expressions(Values):
 
     def method(self, e: ast.Call, f: ast.Attribute, st: State) -> Value:
         views = self.views
+        if is_super(f.value):
+            return self.above(e, f, st)
         if (found := self.kind_at(f.value, st)) and found.fields:
             return self.own_method(e, f, self.ev(f.value, st), views, st)
         if e.keywords or any(isinstance(a, ast.Starred) for a in e.args):
@@ -1045,6 +1119,9 @@ class Expressions(Values):
 
     def write(self, v: Ref, e: z3.ExprRef, at: ast.AST, st: State) -> None:
         """Change a list, dict or set, for every name it has."""
+        if v.id in self.making:
+            st.heap[v.id] = e
+            return
         if not self.tracking:
             raise NeedsTracking
         for name, p in self.entry.items():

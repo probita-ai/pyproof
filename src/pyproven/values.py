@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 import z3
 
 from .module import Failure, Function, Module, Report, Unsupported
-from .types import CHANGING, FLOAT, INT, NONE, Names, Type, changeable, choose, equal, facts, fresh, has_var, is_nothing, nothing, payload, show, some
+from .types import CHANGING, FLOAT, INT, NONE, Names, Type, by_identity, changeable, choose, equal, facts, fresh, has_var, is_nothing, nothing, payload, show, some
 
 Heap = dict[int, z3.ExprRef]
 
@@ -53,9 +53,11 @@ class State:
     errors: frozenset[str] = frozenset()
     # The functions inside this one that have been defined by now.
     inner: frozenset[str] = frozenset()
+    # In `__init__`, the fields of the new object that have no value yet.
+    missing: frozenset[str] = frozenset()
 
     def fork(self, *facts: z3.BoolRef) -> State:
-        return State(dict(self.env), [*self.facts, *facts], dict(self.heap), self.old, self.abstract, self.errors, self.inner)
+        return State(dict(self.env), [*self.facts, *facts], dict(self.heap), self.old, self.abstract, self.errors, self.inner, self.missing)
 
 
 @dataclass
@@ -140,6 +142,10 @@ class Values:
         # The calls of async functions that were waited for.
         self.found_waiting: set[ast.expr] = set()
         self.result: tuple[Type, z3.ExprRef] | None = None
+        # The object that is being made, if this is an `__init__`.
+        self.starting = next(iter(f.params)) if f.sets else None
+        # Objects that were just made, and that nothing else knows yet.
+        self.making: set[int] = set()
 
     def fresh(self, name: str, t: Type, st: State) -> z3.ExprRef:
         e = fresh(name, t, self.names)
@@ -255,6 +261,8 @@ class Values:
         a, b = self.same(a, b, at, st)
         if a.t.kind == "call":
             raise Unsupported(at, f"two functions cannot be compared: {ast.unparse(at)}")
+        if x := by_identity(a.t):
+            raise Unsupported(at, f"`==` on a {x} asks whether it is the same object, which is not known here; compare its fields, or make it a dataclass: {ast.unparse(at)}")
         self.compares |= has_var(a.t)
         return equal(a.t, self.look(a, st), self.look(b, st), self.names)
 
@@ -297,7 +305,7 @@ class Values:
                 s.add(*[n <= 4 for v in self.entry.values() if (n := self.length(v)) is not None])
                 if s.check() == z3.sat:
                     model = s.model()
-                failure.example = {p: show(model, v.t, self.entry_heap[v.id] if isinstance(v, Ref) else v.e) for p, v in self.entry.items()}
+                failure.example = {p: show(model, v.t, self.entry_heap[v.id] if isinstance(v, Ref) else v.e) for p, v in self.entry.items() if p != self.starting}
                 if kind == "ensures" and self.result is not None:
                     failure.result = show(model, *self.result)
                 # A dict or set the solver could not spell out may not exist.
