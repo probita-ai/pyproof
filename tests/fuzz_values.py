@@ -416,6 +416,13 @@ def other(v: Any) -> Any:
     return P(v.n + 1, v.s) if isinstance(v, P) else (v[0] + 1, v[1])
 
 
+def large(v: Any) -> bool:
+    """Whether this is, or holds, a list that keeps growing."""
+    if isinstance(v, (list, dict, set, str)) and len(v) > 200:
+        return True
+    return any(map(large, v)) if isinstance(v, (list, tuple)) else any(map(large, vars(v).values())) if hasattr(v, "xs") and hasattr(v, "__dict__") else False
+
+
 def run(source: str, inputs: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
     """What really happens. Broken contracts are noticed."""
     rounds = 0
@@ -452,7 +459,7 @@ def run(source: str, inputs: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
         # A loop that adds to its own list never ends, and one that doubles it fills the memory.
         nonlocal steps
         steps += 1
-        if steps > 5000 or any(hasattr(v, "__len__") and len(v) > 200 for v in frame.f_locals.values()):
+        if steps > 5000 or any(map(large, frame.f_locals.values())):
             raise Skip
         return trace
 
