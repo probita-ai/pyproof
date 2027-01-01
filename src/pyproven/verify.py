@@ -214,9 +214,24 @@ class Run(Expressions):
         env = st.env
         st.env = {**params, **{a.arg: result for a in x.args.args}}
         try:
+            if isinstance(x.body, ast.Lambda) and result.t.kind == "call":
+                return self.for_all(x.body, result, st)
             return self.contract(x.body, st)
         finally:
             st.env = env
+
+    def for_all(self, x: ast.Lambda, f: Value, st: State) -> z3.BoolRef:
+        """`lambda f: lambda x: f(x) > x` promises this of a returned function for every value."""
+        names = [a.arg for a in x.args.args]
+        xs = [z3.Const(self.names(n), sort(t)) for n, t in zip(names, f.t.args)]
+        st.env = st.env | {n: V(t, v) for n, t, v in zip(names, f.t.args, xs)}
+        start = len(st.facts)
+        claim = self.contract(x.body, st)
+        if self.quiet:
+            # Reading it cannot fail, whichever values it is about.
+            st.facts[start:] = [z3.ForAll(xs, y) for y in st.facts[start:]]
+        e = self.look(f, st)
+        return z3.ForAll(xs, claim, patterns=[z3.Select(e, *xs)] if z3.is_const(e) else [])
 
     def ended(self, st: State, v: Value | None, error: str | None = None) -> None:
         for n in self.f.modifies:
@@ -276,7 +291,7 @@ class Run(Expressions):
             case ast.Assign(targets=[target]):
                 self.assign(target, s.value, st)
             case ast.AnnAssign(target=ast.Name(id=name)):
-                t = self.m.type(s.annotation, s, self.f.names)
+                t = self.m.parameter(s, self.f.names, s.annotation)
                 self.compares |= var_as_key(t)
                 if self.declared.setdefault(name, t) != t:
                     raise Unsupported(s, f"`{name}` is given two types")
@@ -310,6 +325,9 @@ class Run(Expressions):
                 return self.block(s.body, st.fork(test)) + self.block(s.orelse, st.fork(z3.Not(test)))
             case ast.While() | ast.For():
                 return self.loop(s, st)
+            case ast.FunctionDef():
+                self.inside(s)
+                st.inner |= {s.name}
             case ast.Try():
                 return self.attempted(s, st)
             case ast.Match():
@@ -339,7 +357,7 @@ class Run(Expressions):
         else:
             self.returning = True
             try:
-                v = self.ev(s.value, st, ret)
+                v = self.ev(s.value, st, ret) if ret.kind != "call" else self.handed(s.value, ret, st)
             finally:
                 self.returning = False
             if any(not st.heap[i].eq(x) for i, x in self.packed):
@@ -360,6 +378,14 @@ class Run(Expressions):
         if isinstance(v, V) and v.inner:
             self.packed += st.heap.items()
         self.give(v, s, st, list(self.returned), list(self.packed))
+
+    def handed(self, x: ast.expr, want: Type, st: State) -> Value:
+        """A function as a result. It is used after this one has ended, so what it looks at must stay as it is."""
+        self.returning = False
+        made = isinstance(x, ast.Lambda) or (isinstance(x, ast.Name) and x.id in st.inner)
+        if made and any(frame.final for frame in self.frames):
+            raise Unsupported(x, "`finally` could still change what this function looks at; return it after the try")
+        return self.function(x, want, {}, self.f.name, self.f, st, stays=True)
 
     def give(self, v: Value, s: ast.Return, st: State, returned: list[int], packed: list[tuple[int, z3.ExprRef]]) -> None:
         """Leave the function, by way of the `finally` around this if there is one."""
@@ -455,6 +481,21 @@ class Run(Expressions):
                     y.errors -= {name}
             out += ends
         return out
+
+    # ---- functions in this one ----
+
+    def inside(self, s: ast.FunctionDef) -> ast.Lambda:
+        """`def add(x: int) -> int: return x + n` as a lambda. It sees the variables around it as they are when it is used."""
+        if s not in self.f.node.body or sum(n == s.name for x in self.f.body for n in bound_names(x)) != 1 or s.name in self.f.params:
+            raise Unsupported(s, f"a function inside another one must be at its top level, with a name of its own: {s.name}")
+        body = [x for i, x in enumerate(s.body) if i or not (isinstance(x, ast.Expr) and isinstance(x.value, ast.Constant))]
+        a = s.args
+        if s.decorator_list or getattr(s, "type_params", None) or a.vararg or a.kwarg or a.kwonlyargs or a.posonlyargs or a.defaults or len(body) != 1 or not isinstance(body[0], ast.Return) or not body[0].value:
+            raise Unsupported(s, f"a function inside another one can only have a `return` in it, and plain parameters: {s.name}")
+        return ast.copy_location(ast.Lambda(a, body[0].value), s)
+
+    def says(self, s: ast.FunctionDef) -> Type:
+        return Type("call", tuple(self.m.type(x, s, self.f.names) for x in [*(p.annotation for p in s.args.args), s.returns]))
 
     # ---- match ----
 
@@ -1158,9 +1199,26 @@ class Run(Expressions):
         for a in t.args:
             self.keys(a, name, e)
 
-    def function(self, x: ast.expr, want: Type, known: Known, name: str, g: Function, st: State) -> Value:
-        """A function as an argument. It must work for every value, since it is not known which ones it will get."""
+    def function(self, x: ast.expr, want: Type, known: Known, name: str, g: Function, st: State, stays: bool = False) -> Value:
+        """A function as an argument or, if it `stays`, as a result. It must work for every value, since it is not known which
+        ones it will get."""
         *takes, gives = want.args
+        if isinstance(x, ast.Call):
+            v = self.ev(x, st)
+            for a, b in zip(want.args, v.t.args if v.t.kind == "call" and len(v.t.args) == len(want.args) else ()):
+                learn(a, b, known)
+            if v.t != Type("call", tuple(swap(t, known) for t in want.args)):
+                raise Unsupported(x, f"expected {want}, found {v.t}: {ast.unparse(x)}")
+            return v
+        own_type: Type | None = None
+        if isinstance(x, ast.Name) and x.id in st.inner:
+            s = next(s for s in self.f.node.body if isinstance(s, ast.FunctionDef) and s.name == x.id)
+            x, own_type = self.inside(s), self.says(s)
+            if len(own_type.args) == len(want.args):
+                for a, b in zip(want.args, own_type.args):
+                    learn(a, b, known)
+            if own_type != Type("call", tuple(swap(t, known) for t in want.args)):
+                raise Unsupported(s, f"expected {want}, found {own_type}: {s.name}")
         if isinstance(x, ast.Name) and x.id in st.env and (v := st.env[x.id]).t.kind == "call":
             if len(v.t.args) == len(want.args):
                 for a, b in zip(want.args, v.t.args):
@@ -1188,10 +1246,16 @@ class Run(Expressions):
         if any(set(self.variables(t)) - set(known) for t in takes):
             raise Unsupported(x, f"what this lambda takes is not clear from the other arguments: {ast.unparse(x)}")
         inside = {p.arg for p in a.args}
-        if g.modifies or g.waits:
+        # What is returned can hold on to this one.
+        later = stays or g.ret.kind == "call"
+        if later and not stays:
+            for n in ast.walk(x.body):
+                if isinstance(n, ast.Name) and n.id not in inside and n.id in st.env and not self.settled(n.id):
+                    raise Unsupported(x, f"what {name} returns can use this function later, and `{n.id}` may have another value by then; give that value a name of its own")
+        if g.modifies or g.waits or later:
             for n in ast.walk(x.body):
                 if isinstance(n, ast.Name) and n.id not in inside and n.id in st.env and changeable(st.env[n.id].t):
-                    raise Unsupported(x, f"{name} {'waits for others' if g.waits else 'changes something'}, and this lambda uses `{n.id}`, which can change")
+                    raise Unsupported(x, f"this function can be used after {name} has ended, and looks at `{n.id}`, which can change" if later else f"{name} {'waits for others' if g.waits else 'changes something'}, and this lambda uses `{n.id}`, which can change")
         end, xs = st.fork(), [z3.Const(self.names(p.arg), sort(t)) for p, t in zip(a.args, ts)]
         end.env |= {p.arg: V(t, v) for p, t, v in zip(a.args, ts, xs)}
         end.old = None
@@ -1208,6 +1272,12 @@ class Run(Expressions):
         if changeable(to) or to == NONE:
             raise Unsupported(x, f"this lambda gives back a {to}, which is not supported: {ast.unparse(x)}")
         return V(Type("call", (*ts, to)), z3.Lambda(xs, answer))
+
+    def settled(self, name: str) -> bool:
+        """Whether a variable keeps the value that it has now, wherever this function goes from here."""
+        given = sum(n == name for s in self.f.body for n in bound_names(s))
+        loops = [x for x in ast.walk(self.f.node) if isinstance(x, (ast.For, ast.While))]
+        return given + (name in self.f.params) == 1 and not any(n == name for x in loops for n in bound_names(x))
 
     def by_name(self, k: Function, x: ast.expr, want: Type, known: Known, st: State) -> Value:
         *takes, gives = want.args

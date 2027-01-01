@@ -433,14 +433,15 @@ class Module:
                     found.append(name)
         return {n: Type("var", name=n, home=f"{self.path or ''}:{f.name}") for n in found}
 
-    def parameter(self, p: ast.arg, names: dict[str, Type]) -> Type:
-        match p.annotation:
+    def parameter(self, p: ast.AST, names: dict[str, Type], said: ast.expr | None) -> Type:
+        """The type of a parameter, a result or a variable, which can also be a function."""
+        match said:
             case ast.Subscript(value=ast.Name(id="Callable"), slice=ast.Tuple(elts=[ast.List(elts=takes), gives])) if self.comes_from("Callable", "collections.abc", "typing"):
                 ts = [self.type(x, p, names) for x in [*takes, gives]]
                 if not takes or NONE in ts or any(map(changeable, ts)):
-                    raise Unsupported(p, f"a function given as an argument must take and give back values that cannot change: {ast.unparse(p.annotation)}")
+                    raise Unsupported(p, f"a function that is given or returned must take and give back values that cannot change: {ast.unparse(said)}")
                 return Type("call", tuple(ts))
-        return self.type(p.annotation, p, names)
+        return self.type(said, p, names)
 
     def read(self, f: ast.FunctionDef | ast.AsyncFunctionDef, name: str, owner: Type | None) -> Function:
         """`owner` is the class if this is a method."""
@@ -472,7 +473,7 @@ class Module:
         this = [*a.posonlyargs, *a.args][:1] if owner else []
         if owner and not this:
             raise Unsupported(f, "a method needs a parameter for the object, such as self")
-        params = {p.arg: owner if owner and p in this and p.annotation is None else self.parameter(p, names) for p in every}
+        params = {p.arg: owner if owner and p in this and p.annotation is None else self.parameter(p, names, p.annotation) for p in every}
         if owner and params[this[0].arg] != owner:
             raise Unsupported(f, f"`{this[0].arg}` must be of the class itself")
         if isinstance(f, ast.AsyncFunctionDef) and (shared := [n for n, t in params.items() if changeable(t)]):
@@ -483,7 +484,7 @@ class Module:
         for p, default in [*zip(plain[len(plain) - len(a.defaults) :], a.defaults), *zip(a.kwonlyargs, a.kw_defaults)]:
             if default:
                 self.default(default, params[p.arg])
-        ret = self.type(f.returns, f, names)
+        ret = self.parameter(f, names, f.returns)
         body = list(f.body)
         if isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
             body.pop(0)
@@ -523,6 +524,10 @@ class Module:
                 plain = len(x.args.args)
                 if x.args.vararg or x.args.kwarg or x.args.kwonlyargs or x.args.posonlyargs or x.args.defaults or plain != (0 if ret == NONE else 1):
                     raise Unsupported(s, "the lambda takes the result and nothing else" if ret != NONE else "this function returns nothing, so write ensures(lambda: ...)")
+                if ret.kind == "call" and isinstance(every := x.body, ast.Lambda):
+                    e = every.args
+                    if e.vararg or e.kwarg or e.kwonlyargs or e.posonlyargs or e.defaults or len(e.args) != len(ret.args) - 1:
+                        raise Unsupported(s, f"the inner lambda takes what the returned function takes, as in ensures(lambda f: lambda {', '.join(f'x{i + 1}' for i in range(len(ret.args) - 1))}: ...)")
                 out.ensures.append(x)
         placed = {id(s.value) for s in f.body if isinstance(s, ast.Expr) and s not in body}
         for loop in ast.walk(f):

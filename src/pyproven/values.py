@@ -51,9 +51,11 @@ class State:
     abstract: bool = False
     # The names that stand for an error being handled, as in `except KeyError as e`.
     errors: frozenset[str] = frozenset()
+    # The functions inside this one that have been defined by now.
+    inner: frozenset[str] = frozenset()
 
     def fork(self, *facts: z3.BoolRef) -> State:
-        return State(dict(self.env), [*self.facts, *facts], dict(self.heap), self.old, self.abstract, self.errors)
+        return State(dict(self.env), [*self.facts, *facts], dict(self.heap), self.old, self.abstract, self.errors, self.inner)
 
 
 @dataclass
@@ -171,6 +173,8 @@ class Values:
     def placed(self, v: Value, at: ast.AST, st: State) -> V:
         """A value about to be put inside another one."""
         shared = isinstance(v, Ref) or v.inner
+        if v.t.kind == "call":
+            raise Unsupported(at, f"a function cannot be put in something else: {ast.unparse(at)}")
         if changeable(v.t) and shared and self.returning:
             if isinstance(v, Ref):
                 self.returned.append(v.id)
@@ -249,6 +253,8 @@ class Values:
 
     def equal(self, a: Value, b: Value, at: ast.AST, st: State) -> z3.BoolRef:
         a, b = self.same(a, b, at, st)
+        if a.t.kind == "call":
+            raise Unsupported(at, f"two functions cannot be compared: {ast.unparse(at)}")
         self.compares |= has_var(a.t)
         return equal(a.t, self.look(a, st), self.look(b, st), self.names)
 

@@ -184,6 +184,12 @@ class Expressions(Values):
                 return self.mapped(e, st)
             case ast.Await():
                 return self.wait(e, st)
+            case ast.Call(func=ast.Call()):
+                # `adder(3)(4)`.
+                f = self.ev(e.func, st)
+                if f.t.kind != "call":
+                    raise Unsupported(e, f"{f.t} is not a function: {ast.unparse(e.func)}")
+                return self.ask(f, e, st)
             case ast.Call(func=ast.Name(id=name)):
                 return self.call(name, e, st, hint)
             case ast.Call(func=ast.Attribute()):
@@ -714,6 +720,8 @@ class Expressions(Values):
             raise Unsupported(e, f"{name}(...) must be a statement of its own")
         if name in st.env and (v := st.env[name]).t.kind == "call":
             return self.ask(v, e, st)
+        if name in st.inner:
+            raise Unsupported(e, f"`{name}` is a function inside this one, which can only be returned or given to another function")
         if name in self.local or name in st.env:
             raise Unsupported(e, f"`{name}` is a variable here")
         if name == "old":
